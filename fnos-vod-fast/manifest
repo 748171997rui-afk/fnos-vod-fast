@@ -1,5 +1,5 @@
 appname               = fnos-vod-fast
-version               = 1.2.1
+version               = 1.3.0
 display_name          = 极速影视源聚合
 desc                  = 基于真1080P SPS解析、HLS强证据去插播广告与首片内存共享预热原理的飞牛NAS影视源聚合筛选器，输出几乎秒播的高清无广源
 platform              = all

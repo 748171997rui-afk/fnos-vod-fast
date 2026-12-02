@@ -180,13 +180,18 @@
           <input type="checkbox" id="optAdFilter" onchange="saveSettings()" />
         </label>
         <label class="toggle-item">
-          <div><b>M3U8 轻量去广代理</b><small>仅代理几十KB清单，后续TS分片直连CDN</small></div>
+          <div><b>M3U8 轻量去广代理</b><small>仅代理几十KB清单，后续TS分片直连CDN（支持外网CF Tunnel）</small></div>
           <input type="checkbox" id="optProxy" onchange="saveSettings()" />
         </label>
         <label class="toggle-item">
-          <div><b>首片流内存预热秒播</b><small>探源同步下首片进NAS内存，播放器零重拉</small></div>
+          <div><b>首片流内存预热秒播</b><small>局域网自动内存接管首片；外网/CF Tunnel自动直连省带宽</small></div>
           <input type="checkbox" id="optWarm" onchange="saveSettings()" />
         </label>
+      </div>
+      <div class="row-form" style="margin-top:12px;margin-bottom:0">
+        <input type="text" id="inPublicBase" placeholder="可选：外网固定域名（留空则自动适配内网IP与CF Tunnel域名）" style="flex:1;min-width:240px" />
+        <input type="text" id="inAccessToken" placeholder="可选：外网访问密钥 Token（留空不鉴权）" style="width:240px" />
+        <button class="secondary" onclick="saveSettings()">保存外网配置</button>
       </div>
     </div>
 
@@ -268,11 +273,27 @@
       window._tt = setTimeout(() => el.style.display = 'none', 2600);
     }
 
+    function getSavedToken() {
+      const u = new URLSearchParams(location.search).get('token');
+      if (u) {
+        localStorage.setItem('vod_fast_token', u);
+        return u;
+      }
+      return localStorage.getItem('vod_fast_token') || '';
+    }
+
     async function api(url, opts = {}) {
-      const res = await fetch(url, {
-        headers: { 'Content-Type': 'application/json' },
-        ...opts,
-      });
+      const tok = getSavedToken();
+      const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+      if (tok) headers['X-Access-Token'] = tok;
+      const res = await fetch(url, { ...opts, headers });
+      if (res.status === 401) {
+        const entered = prompt('该管理面板已启用访问密钥，请输入 Token：');
+        if (entered) {
+          localStorage.setItem('vod_fast_token', entered.trim());
+          return api(url, opts);
+        }
+      }
       return res.json();
     }
 
@@ -333,6 +354,10 @@
       document.getElementById('optAdFilter').checked = !!d.settings.enable_ad_filter;
       document.getElementById('optProxy').checked = !!d.settings.enable_m3u8_proxy;
       document.getElementById('optWarm').checked = !!d.settings.enable_warm_first_seg;
+      const pubEl = document.getElementById('inPublicBase');
+      if (document.activeElement !== pubEl) pubEl.value = d.settings.public_base_url || '';
+      const tokEl = document.getElementById('inAccessToken');
+      if (document.activeElement !== tokEl) tokEl.value = d.settings.access_token || '';
 
       const scanEl = document.getElementById('scanBadge');
       if (d.scanning) {
@@ -401,8 +426,13 @@
           enable_ad_filter: document.getElementById('optAdFilter').checked,
           enable_m3u8_proxy: document.getElementById('optProxy').checked,
           enable_warm_first_seg: document.getElementById('optWarm').checked,
+          public_base_url: document.getElementById('inPublicBase').value.trim(),
+          access_token: document.getElementById('inAccessToken').value.trim(),
         })
       });
+      const newTok = document.getElementById('inAccessToken').value.trim();
+      if (newTok) localStorage.setItem('vod_fast_token', newTok);
+      else localStorage.removeItem('vod_fast_token');
       toast('策略已保存并立即生效');
       loadDashboard();
     }

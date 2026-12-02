@@ -87,7 +87,41 @@ def make_handler(ctx: AppContext):
 
         def _base_url(self) -> str:
             host = self.headers.get("Host") or "127.0.0.1:18690"
-            return f"http://{host}"
+            proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            if not proto:
+                cf_vis = self.headers.get("CF-Visitor") or ""
+                if '"https"' in cf_vis.lower():
+                    proto = "https"
+            if proto not in ("http", "https"):
+                proto = "http"
+            return f"{proto}://{host}"
+
+        def _is_external_request(self) -> bool:
+            if self.headers.get("CF-Connecting-IP") or self.headers.get("CF-RAY"):
+                return True
+            host = (self.headers.get("Host") or "").split(":", 1)[0].lower()
+            if not host or host in ("localhost", "127.0.0.1"):
+                return False
+            if host.startswith(("192.168.", "10.", "100.")) or host.endswith(".local"):
+                return False
+            if host.startswith("172."):
+                try:
+                    oct2 = int(host.split(".")[1])
+                    if 16 <= oct2 <= 31:
+                        return False
+                except Exception:
+                    pass
+            return True
+
+        def _check_auth(self, qs: Dict[str, str]) -> bool:
+            required = (ctx.store.get_settings().get("access_token") or "").strip()
+            if not required:
+                return True
+            got = (qs.get("token") or self.headers.get("X-Access-Token") or "").strip()
+            if got == required:
+                return True
+            self._send_json({"error": "unauthorized: invalid or missing token"}, status=401)
+            return False
 
         def _send_json(self, obj: Any, status: int = 200) -> None:
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -151,28 +185,6 @@ def make_handler(ctx: AppContext):
             if path in ("/", "/index.html"):
                 self._serve_index()
                 return
-            if path == "/api/dashboard":
-                self._handle_dashboard()
-                return
-            if path == "/api/sources":
-                self._send_json({"sources": ctx.store.list_sources()})
-                return
-            if path == "/api/logs":
-                limit = int(qs.get("limit") or "80")
-                self._send_json({"logs": ctx.store.recent_logs(min(limit, 300))})
-                return
-            if path == "/api/tvbox.json":
-                cfg = ctx.aggregator.build_tvbox_config(self._base_url())
-                self._send_json(cfg)
-                return
-            if path == "/api/cms" or path.startswith("/api/cms/site/"):
-                if path.startswith("/api/cms/site/"):
-                    site_key = path[len("/api/cms/site/") :].strip("/")
-                    if site_key:
-                        qs["site"] = site_key
-                res = ctx.aggregator.handle_cms(qs, self._base_url())
-                self._send_json(res)
-                return
             if path == "/proxy/m3u8" or path.startswith("/proxy/m3u8/"):
                 tok = qs.get("t", "")
                 if not tok and path.startswith("/proxy/m3u8/"):
@@ -195,11 +207,46 @@ def make_handler(ctx: AppContext):
                 self._handle_proxy_key(tok)
                 return
 
+            if not self._check_auth(qs):
+                return
+
+            if path == "/api/dashboard":
+                self._handle_dashboard()
+                return
+            if path == "/api/sources":
+                self._send_json({"sources": ctx.store.list_sources()})
+                return
+            if path == "/api/logs":
+                limit = int(qs.get("limit") or "80")
+                self._send_json({"logs": ctx.store.recent_logs(min(limit, 300))})
+                return
+            if path == "/api/tvbox.json":
+                cfg = ctx.aggregator.build_tvbox_config(self._base_url())
+                tok = (ctx.store.get_settings().get("access_token") or "").strip()
+                if tok:
+                    for s in cfg.get("sites", []):
+                        if isinstance(s, dict) and s.get("api") and "token=" not in s["api"]:
+                            sep = "&" if "?" in s["api"] else "?"
+                            s["api"] = f"{s['api']}{sep}token={tok}"
+                self._send_json(cfg)
+                return
+            if path == "/api/cms" or path.startswith("/api/cms/site/"):
+                if path.startswith("/api/cms/site/"):
+                    site_key = path[len("/api/cms/site/") :].strip("/")
+                    if site_key:
+                        qs["site"] = site_key
+                res = ctx.aggregator.handle_cms(qs, self._base_url())
+                self._send_json(res)
+                return
+
             self._send_json({"error": "not found"}, status=404)
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+            qs = {k: v[0] for k, v in parse_qs(parsed.query).items() if v}
+            if not self._check_auth(qs):
+                return
             body = self._read_json_body()
 
             if path == "/api/sources":
@@ -314,6 +361,9 @@ def make_handler(ctx: AppContext):
 
         def do_PUT(self) -> None:
             parsed = urlparse(self.path)
+            qs = {k: v[0] for k, v in parse_qs(parsed.query).items() if v}
+            if not self._check_auth(qs):
+                return
             if parsed.path == "/api/settings":
                 body = self._read_json_body()
                 updated = ctx.store.update_settings(body)
@@ -324,6 +374,8 @@ def make_handler(ctx: AppContext):
         def do_DELETE(self) -> None:
             parsed = urlparse(self.path)
             qs = {k: v[0] for k, v in parse_qs(parsed.query).items() if v}
+            if not self._check_auth(qs):
+                return
             if parsed.path == "/api/sources":
                 key = (qs.get("key") or "").strip()
                 if key:
@@ -351,6 +403,8 @@ def make_handler(ctx: AppContext):
             sources = ctx.store.list_sources()
             settings = ctx.store.get_settings()
             base = (settings.get("public_base_url") or self._base_url()).rstrip("/")
+            tok = (settings.get("access_token") or "").strip()
+            tok_q = f"?token={tok}" if tok else ""
             ready_1080p = sum(1 for s in sources if s["enabled"] and s["status"] == "ready_1080p")
             circuit_open = sum(1 for s in sources if s["is_circuit_open"])
             ads_total = sum(int(s.get("ads_removed_total") or 0) for s in sources)
@@ -366,8 +420,8 @@ def make_handler(ctx: AppContext):
                         "cache": WARM_CACHE.stats(),
                     },
                     "urls": {
-                        "tvbox_json": f"{base}/api/tvbox.json",
-                        "super_cms": f"{base}/api/cms",
+                        "tvbox_json": f"{base}/api/tvbox.json{tok_q}",
+                        "super_cms": f"{base}/api/cms{tok_q}",
                     },
                     "settings": settings,
                     "sources": sources,
@@ -408,9 +462,12 @@ def make_handler(ctx: AppContext):
                             media_url, _, raw_bytes = sub
                             raw_text = raw_bytes.decode("utf-8", errors="ignore").lstrip("\ufeff")
 
+            # Only proxy first segment from NAS RAM for LAN clients; external/Cloudflare Tunnel clients
+            # get ad-free M3U8 via NAS but stream all .ts segments directly from upstream CDN!
+            use_warm_seg = warm_seg and not self._is_external_request()
             preview = filter_playlist(raw_text, media_url, source_key=source_key, enable_filter=enable_ad)
             first_override = None
-            if warm_seg and preview.first_segment and preview.first_segment.url:
+            if use_warm_seg and preview.first_segment and preview.first_segment.url:
                 seg_u = preview.first_segment.url
                 if WARM_CACHE.get_warmed(seg_u, evict_large=False) or WARM_CACHE.get_shared(seg_u):
                     seg_tok = WARM_CACHE.register_token(seg_u, source_key=source_key, ttl_sec=600.0)
@@ -428,7 +485,7 @@ def make_handler(ctx: AppContext):
                 source_key=source_key,
                 enable_filter=enable_ad,
                 first_seg_override_url=first_override,
-                key_url_rewriter=_key_rewriter if warm_seg else None,
+                key_url_rewriter=_key_rewriter if use_warm_seg else None,
             )
             if final_res.removed_segments > 0:
                 ctx.store.add_ads_removed(source_key, final_res.removed_segments)

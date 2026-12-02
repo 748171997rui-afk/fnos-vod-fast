@@ -34,7 +34,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "daily_scan_hour": 2,          # Daily full scan hour (02:00 local time)
     "probe_timeout_sec": 3.5,      # HTTP probe timeout
     "min_vod_duration_sec": 90,    # Block fake short VOD clips (<90s)
-    "public_base_url": "",         # Optional override e.g. http://192.168.1.10:18690
+    "public_base_url": "",         # Optional override e.g. https://tv.rui.kdns.fr
+    "access_token": "",            # Optional token to protect Web UI & APIs on public internet
 }
 
 # Built-in curated fast CMS presets (users can import with one click or add their own)
