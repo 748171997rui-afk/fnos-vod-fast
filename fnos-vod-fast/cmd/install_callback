@@ -1,0 +1,18 @@
+#!/bin/bash
+set -e
+
+mkdir -p "${TRIM_PKGVAR}/data"
+chmod +x "${TRIM_APPDEST}/server/server.py" 2>/dev/null || true
+
+WEB_PORT="${wizard_port:-18690}"
+
+cat > "${TRIM_PKGVAR}/config.env" <<EOF
+WEB_PORT=${WEB_PORT}
+EOF
+chmod 600 "${TRIM_PKGVAR}/config.env"
+
+if [ -f "${TRIM_APPDEST}/ui/config" ] && [ "${WEB_PORT}" != "18690" ]; then
+    sed -i "s/\"port\": \"18690\"/\"port\": \"${WEB_PORT}\"/" "${TRIM_APPDEST}/ui/config" || true
+fi
+
+exit 0

@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""
+SQLite persistence for sources, Summer-Tv style Bayesian quality scoring,
+30-day half-life decay, tiered circuit breaker, settings, and probe logs.
+"""
+
+from contextlib import contextmanager
+import json
+import math
+import os
+import sqlite3
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+
+HALF_LIFE_SEC = 30.0 * 24 * 3600
+UNKNOWN_MS = 3000.0
+SPEED_SCALE_MS = 8000.0
+
+COOLDOWN_STEP1_SEC = 30 * 60       # 3 consecutive fails -> 30m
+COOLDOWN_STEP2_SEC = 3 * 3600      # 4..5 consecutive fails -> 3h
+COOLDOWN_STEP3_SEC = 12 * 3600     # >=6 consecutive fails -> 12h
+
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    "strict_1080p": True,          # True: only >=1080P; False: prefer 1080P, allow 720P fallback
+    "auto_delete_failed": True,    # Auto-delete sources that fail stream probing
+    "block_adult": True,           # Filter adult categories, titles, and sources
+    "enable_ad_filter": True,      # HLS strong-evidence ad removal
+    "enable_m3u8_proxy": True,     # Proxy M3U8 text through NAS for ad removal + warm first segment
+    "enable_warm_first_seg": True, # Pre-warm first .ts segment into NAS RAM for instant playback
+    "target_1080p_count": 30,      # Stop probing once this many ready_1080p sources exist
+    "github_max_sources": 100,     # Stop GitHub discovery once this many sources collected
+    "daily_scan_hour": 2,          # Daily full scan hour (02:00 local time)
+    "probe_timeout_sec": 3.5,      # HTTP probe timeout
+    "min_vod_duration_sec": 90,    # Block fake short VOD clips (<90s)
+    "public_base_url": "",         # Optional override e.g. http://192.168.1.10:18690
+}
+
+# Built-in curated fast CMS presets (users can import with one click or add their own)
+PRESET_SOURCES = [
+    {"key": "dyttzy", "name": "电影天堂", "api_url": "http://caiji.dyttzyapi.com/api.php/provide/vod/"},
+    {"key": "bfzy", "name": "暴风资源", "api_url": "https://bfzyapi.com/api.php/provide/vod/"},
+    {"key": "ffzy", "name": "非凡资源", "api_url": "https://api.ffzyapi.com/api.php/provide/vod/"},
+    {"key": "tyyszy", "name": "天涯资源", "api_url": "https://tyyszy.com/api.php/provide/vod/"},
+    {"key": "360zy", "name": "360资源", "api_url": "https://360zy.com/api.php/provide/vod/"},
+    {"key": "maotaizy", "name": "茅台资源", "api_url": "https://caiji.maotaizy.cc/api.php/provide/vod/"},
+    {"key": "wolong", "name": "卧龙资源", "api_url": "https://wolongzyw.com/api.php/provide/vod/"},
+    {"key": "lzzy", "name": "量子资源", "api_url": "https://cj.lziapi.com/api.php/provide/vod/"},
+    {"key": "hongniu", "name": "红牛资源", "api_url": "https://www.hongniuzy2.com/api.php/provide/vod/"},
+]
+
+
+def calc_decay(age_sec: float) -> float:
+    if age_sec <= 0:
+        return 1.0
+    return math.pow(0.5, age_sec / HALF_LIFE_SEC)
+
+
+def calc_quality_score(
+    success: float,
+    fail: float,
+    avg_ms: float,
+    fhd_cnt: int,
+    hd_cnt: int,
+    sd_cnt: int,
+    cool_until: float,
+    now: float,
+) -> float:
+    """Summer-Tv Bayesian smoothed success rate * speed factor + 1080P/SD quality adjustment."""
+    rate = (success + 1.0) / (success + fail + 2.0)
+    ms = avg_ms if avg_ms > 0 else UNKNOWN_MS
+    base = rate / (1.0 + ms / SPEED_SCALE_MS)
+    total_q = fhd_cnt + hd_cnt + sd_cnt
+    q_adj = 0.0
+    if total_q > 0:
+        # Reward 1080P/4K strongly, mild neutral for 720P, penalize SD
+        q_adj = ((fhd_cnt * 1.2 + hd_cnt * 0.2 - sd_cnt * 1.2) / (total_q + 4.0)) * 0.08
+    score = max(0.01, base + q_adj)
+    if cool_until > now:
+        score *= 0.25
+    return round(score, 4)
+
+
+class Store:
+    def __init__(self, data_dir: str):
+        os.makedirs(data_dir, exist_ok=True)
+        self.db_path = os.path.join(data_dir, "vod_fast.db")
+        self._lock = threading.Lock()
+        self._init_db()
+
+    @contextmanager
+    def _conn(self):
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        with self._lock, self._conn() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sources (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    key TEXT UNIQUE NOT NULL,
+                    name TEXT NOT NULL,
+                    api_url TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    headers_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    success_decayed REAL NOT NULL DEFAULT 0.0,
+                    fail_decayed REAL NOT NULL DEFAULT 0.0,
+                    avg_latency_ms REAL NOT NULL DEFAULT 0.0,
+                    fhd_count INTEGER NOT NULL DEFAULT 0,
+                    hd_count INTEGER NOT NULL DEFAULT 0,
+                    sd_count INTEGER NOT NULL DEFAULT 0,
+                    consecutive_fails INTEGER NOT NULL DEFAULT 0,
+                    cool_until REAL NOT NULL DEFAULT 0.0,
+                    last_stat_at REAL NOT NULL DEFAULT 0.0,
+                    last_checked_at REAL NOT NULL DEFAULT 0.0,
+                    last_resolution TEXT NOT NULL DEFAULT '',
+                    last_tier TEXT NOT NULL DEFAULT 'UNKNOWN',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    sample_title TEXT NOT NULL DEFAULT '',
+                    ads_removed_total INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL DEFAULT 0.0
+                );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    k TEXT PRIMARY KEY,
+                    v TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS check_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    source_key TEXT NOT NULL,
+                    source_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    resolution TEXT NOT NULL DEFAULT '',
+                    ads_removed INTEGER NOT NULL DEFAULT 0,
+                    message TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+            for k, v in DEFAULT_SETTINGS.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings (k, v) VALUES (?, ?)",
+                    (k, json.dumps(v)),
+                )
+
+    # ---------------- Settings ----------------
+
+    def get_settings(self) -> Dict[str, Any]:
+        out = dict(DEFAULT_SETTINGS)
+        with self._lock, self._conn() as conn:
+            for row in conn.execute("SELECT k, v FROM settings"):
+                try:
+                    out[row["k"]] = json.loads(row["v"])
+                except Exception:
+                    out[row["k"]] = row["v"]
+        return out
+
+    def update_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock, self._conn() as conn:
+            for k, v in patch.items():
+                if k in DEFAULT_SETTINGS:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO settings (k, v) VALUES (?, ?)",
+                        (k, json.dumps(v)),
+                    )
+        return self.get_settings()
+
+    # ---------------- Sources ----------------
+
+    def list_sources(self) -> List[Dict[str, Any]]:
+        now = time.time()
+        with self._lock, self._conn() as conn:
+            rows = conn.execute("SELECT * FROM sources ORDER BY id ASC").fetchall()
+        result = []
+        for r in rows:
+            d = dict(r)
+            k = calc_decay(now - d["last_stat_at"]) if d["last_stat_at"] > 0 else 1.0
+            d["score"] = calc_quality_score(
+                d["success_decayed"] * k,
+                d["fail_decayed"] * k,
+                d["avg_latency_ms"],
+                d["fhd_count"],
+                d["hd_count"],
+                d["sd_count"],
+                d["cool_until"],
+                now,
+            )
+            d["is_circuit_open"] = d["cool_until"] > now
+            d["cool_remaining_sec"] = max(0, int(d["cool_until"] - now))
+            try:
+                d["headers"] = json.loads(d["headers_json"] or "{}")
+            except Exception:
+                d["headers"] = {}
+            result.append(d)
+        result.sort(key=lambda x: (-int(x["enabled"]), x["is_circuit_open"], -x["score"], x["id"]))
+        return result
+
+    def get_source(self, source_key: str) -> Optional[Dict[str, Any]]:
+        for s in self.list_sources():
+            if s["key"] == source_key:
+                return s
+        return None
+
+    def upsert_source(self, key: str, name: str, api_url: str, headers: Optional[Dict[str, str]] = None, enabled: bool = True) -> Dict[str, Any]:
+        key = key.strip()
+        name = name.strip() or key
+        api_url = api_url.strip()
+        hdr_json = json.dumps(headers or {}, ensure_ascii=False)
+        now = time.time()
+        with self._lock, self._conn() as conn:
+            existing = conn.execute("SELECT id FROM sources WHERE key = ?", (key,)).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE sources SET name=?, api_url=?, headers_json=?, enabled=? WHERE key=?",
+                    (name, api_url, hdr_json, 1 if enabled else 0, key),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO sources (key, name, api_url, enabled, headers_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (key, name, api_url, 1 if enabled else 0, hdr_json, now),
+                )
+        return self.get_source(key)  # type: ignore
+
+    def set_source_enabled(self, source_key: str, enabled: bool) -> bool:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute("UPDATE sources SET enabled=? WHERE key=?", (1 if enabled else 0, source_key))
+            return cur.rowcount > 0
+
+    def reset_circuit(self, source_key: str) -> bool:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE sources SET consecutive_fails=0, cool_until=0, status='pending' WHERE key=?",
+                (source_key,),
+            )
+            return cur.rowcount > 0
+
+    def delete_source(self, source_key: str) -> bool:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute("DELETE FROM sources WHERE key=?", (source_key,))
+            return cur.rowcount > 0
+
+    def delete_failed_sources(self) -> int:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute("DELETE FROM sources WHERE status IN ('failed', 'circuit_open')")
+            return cur.rowcount
+
+    def count_ready_1080p(self) -> int:
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM sources WHERE enabled=1 AND status='ready_1080p'"
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def add_log(
+        self,
+        source_key: str,
+        source_name: str,
+        status: str,
+        message: str,
+        latency_ms: int = 0,
+        resolution: str = "",
+        ads_removed: int = 0,
+    ) -> None:
+        now = time.time()
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO check_logs (ts, source_key, source_name, status, latency_ms, resolution, ads_removed, message)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (now, source_key, source_name, status, int(latency_ms), resolution, int(ads_removed), message[:300]),
+            )
+            conn.execute(
+                "DELETE FROM check_logs WHERE id NOT IN (SELECT id FROM check_logs ORDER BY id DESC LIMIT 300)"
+            )
+
+    def clear_logs(self) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute("DELETE FROM check_logs")
+
+    def record_probe_result(
+        self,
+        source_key: str,
+        ok: bool,
+        latency_ms: int = 0,
+        tier: str = "UNKNOWN",
+        resolution: str = "",
+        sample_title: str = "",
+        ads_removed: int = 0,
+        error: str = "",
+        strict_1080p: bool = True,
+        auto_delete_failed: bool = False,
+    ) -> None:
+        now = time.time()
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM sources WHERE key=?", (source_key,)).fetchone()
+            if not row:
+                return
+            k = calc_decay(now - row["last_stat_at"]) if row["last_stat_at"] > 0 else 1.0
+            s_val = row["success_decayed"] * k
+            f_val = row["fail_decayed"] * k
+            avg_ms = row["avg_latency_ms"]
+            fhd = row["fhd_count"]
+            hd = row["hd_count"]
+            sd = row["sd_count"]
+            cf = row["consecutive_fails"]
+            cool_until = row["cool_until"]
+            ads_total = row["ads_removed_total"] + max(0, ads_removed)
+
+            if ok:
+                s_val += 1.0
+                cf = 0
+                cool_until = 0.0
+                if latency_ms > 0:
+                    avg_ms = latency_ms if avg_ms <= 0 else (avg_ms * 0.7 + latency_ms * 0.3)
+                if tier in ("1080P", "4K"):
+                    fhd += 1
+                    status = "ready_1080p"
+                elif tier == "720P":
+                    hd += 1
+                    status = "low_res" if strict_1080p else "ready_720p"
+                elif tier == "SD":
+                    sd += 1
+                    status = "low_res"
+                else:
+                    status = "ready_unknown"
+            else:
+                f_val += 1.0
+                cf += 1
+                if cf >= 6:
+                    cool_until = now + COOLDOWN_STEP3_SEC
+                elif cf >= 4:
+                    cool_until = now + COOLDOWN_STEP2_SEC
+                elif cf >= 3:
+                    cool_until = now + COOLDOWN_STEP1_SEC
+                status = "circuit_open" if cool_until > now else "failed"
+
+            if not ok and auto_delete_failed:
+                conn.execute("DELETE FROM sources WHERE key=?", (source_key,))
+                conn.execute(
+                    """
+                    INSERT INTO check_logs (ts, source_key, source_name, status, latency_ms, resolution, ads_removed, message)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (now, source_key, row["name"], "deleted_failed", int(latency_ms), "", 0, f"探测失败已自动删除: {error[:200]}"),
+                )
+                conn.execute(
+                    "DELETE FROM check_logs WHERE id NOT IN (SELECT id FROM check_logs ORDER BY id DESC LIMIT 200)"
+                )
+                return
+
+            conn.execute(
+                """
+                UPDATE sources
+                SET status=?, success_decayed=?, fail_decayed=?, avg_latency_ms=?,
+                    fhd_count=?, hd_count=?, sd_count=?, consecutive_fails=?, cool_until=?,
+                    last_stat_at=?, last_checked_at=?, last_resolution=?, last_tier=?,
+                    last_error=?, sample_title=?, ads_removed_total=?
+                WHERE key=?
+                """,
+                (
+                    status,
+                    s_val,
+                    f_val,
+                    avg_ms,
+                    fhd,
+                    hd,
+                    sd,
+                    cf,
+                    cool_until,
+                    now,
+                    now,
+                    resolution or row["last_resolution"],
+                    tier if ok else row["last_tier"],
+                    "" if ok else error[:240],
+                    sample_title or row["sample_title"],
+                    ads_total,
+                    source_key,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO check_logs (ts, source_key, source_name, status, latency_ms, resolution, ads_removed, message)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now,
+                    source_key,
+                    row["name"],
+                    status,
+                    int(latency_ms),
+                    resolution,
+                    int(ads_removed),
+                    "OK" if ok else error[:240],
+                ),
+            )
+            # Keep last 200 logs
+            conn.execute(
+                "DELETE FROM check_logs WHERE id NOT IN (SELECT id FROM check_logs ORDER BY id DESC LIMIT 200)"
+            )
+
+    def add_ads_removed(self, source_key: str, count: int) -> None:
+        if count <= 0 or not source_key:
+            return
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE sources SET ads_removed_total = ads_removed_total + ? WHERE key=?",
+                (int(count), source_key),
+            )
+
+    def recent_logs(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM check_logs ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]

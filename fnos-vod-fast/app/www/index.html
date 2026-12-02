@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>极速影视源聚合 · FastVod Hub</title>
+  <style>
+    :root {
+      --bg: #0b101b;
+      --card: #131b2c;
+      --card-2: #192338;
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #ff8a50;
+      --accent-2: #38bdf8;
+      --green: #10b981;
+      --red: #f43f5e;
+      --yellow: #f59e0b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: radial-gradient(circle at top right, #17243d 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 20px;
+    }
+    .wrap { max-width: 1200px; margin: 0 auto; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; margin-bottom: 20px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .logo {
+      width: 42px; height: 42px; border-radius: 12px;
+      background: linear-gradient(135deg, #ff8a50, #f43f5e);
+      display: grid; place-items: center; font-weight: 800; font-size: 18px; color: #fff;
+      box-shadow: 0 6px 20px rgba(255, 138, 80, 0.35);
+    }
+    .brand h1 { font-size: 20px; font-weight: 700; }
+    .brand p { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    button {
+      border: 1px solid var(--border); background: var(--card-2); color: var(--text);
+      padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
+      transition: .15s;
+    }
+    button:hover { border-color: var(--accent); transform: translateY(-1px); }
+    button.primary { background: linear-gradient(135deg, #ff8a50, #fb7185); color: #1a0d07; border: none; }
+    button.secondary { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.35); color: #7dd3fc; }
+    button.danger { background: rgba(244, 63, 94, 0.12); border-color: rgba(244, 63, 94, 0.35); color: #fda4af; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .stat-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+    }
+    .stat-card .label { font-size: 12px; color: var(--muted); }
+    .stat-card .val { font-size: 26px; font-weight: 800; margin-top: 6px; }
+    .c-accent { color: var(--accent); }
+    .c-green { color: var(--green); }
+    .c-red { color: var(--red); }
+    .c-blue { color: var(--accent-2); }
+
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 18px; margin-bottom: 16px;
+    }
+    .card-title {
+      font-size: 15px; font-weight: 700; margin-bottom: 12px;
+      display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+    }
+    .sub-box {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+      background: var(--card-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px;
+      margin-bottom: 8px;
+    }
+    .sub-box code { flex: 1; font-family: ui-monospace, Consolas, monospace; font-size: 13px; color: #7dd3fc; word-break: break-all; }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    }
+    .b-1080 { background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35); }
+    .b-720 { background: rgba(56, 189, 248, 0.15); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35); }
+    .b-low { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
+    .b-fail { background: rgba(244, 63, 94, 0.16); color: #fb7185; border: 1px solid rgba(244, 63, 94, 0.35); }
+    .b-pend { background: rgba(148, 163, 184, 0.15); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.25); }
+
+    .toggles { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
+    .toggle-item {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      background: var(--card-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+    }
+    .toggle-item small { display: block; color: var(--muted); font-size: 11px; margin-top: 2px; }
+    input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
+
+    .row-form { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+    input[type="text"], input[type="number"], textarea {
+      background: #0d1424; border: 1px solid var(--border); color: var(--text);
+      border-radius: 8px; padding: 8px 10px; font-size: 13px; outline: none;
+    }
+    input[type="text"]:focus, textarea:focus { border-color: var(--accent); }
+    textarea { width: 100%; min-height: 76px; font-family: ui-monospace, Consolas, monospace; }
+
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; }
+    tr:hover td { background: rgba(255, 255, 255, 0.02); }
+    .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; background: #1e293b; color: #fff;
+      border: 1px solid var(--accent); padding: 10px 16px; border-radius: 10px;
+      font-size: 13px; display: none; z-index: 99; box-shadow: 0 10px 30px rgba(0,0,0,.4);
+    }
+    .probe-out {
+      margin-top: 10px; background: #0d1424; border: 1px solid var(--border);
+      border-radius: 8px; padding: 12px; font-size: 13px; display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <div class="logo">⚡</div>
+        <div>
+          <h1>极速影视源聚合 · FastVod Hub</h1>
+          <p>真 1080P SPS 解析 · HLS 强证据去插播广告 · 首片内存共享秒播 · 飞牛 NAS 原生版</p>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="secondary" id="btnZoo" onclick="triggerDiscover('zoo')">🕷️ 抓取 zoo.ink</button>
+        <button class="secondary" id="btnGh" onclick="triggerDiscover('github')">🐙 抓取 GitHub 近半年</button>
+        <button class="secondary" onclick="importPresets()">导入内置源</button>
+        <button class="primary" id="btnScan" onclick="triggerScan()">全量筛选测速</button>
+        <button class="danger" onclick="pruneFailed()">清理失效源</button>
+        <button onclick="loadDashboard()">刷新</button>
+      </div>
+    </header>
+
+    <div class="grid-4">
+      <div class="stat-card"><div class="label">已添加影视源</div><div class="val c-blue" id="stTotal">0</div></div>
+      <div class="stat-card"><div class="label">达标真 1080P 极速源</div><div class="val c-green" id="st1080">0</div></div>
+      <div class="stat-card"><div class="label">熔断隔离源</div><div class="val c-red" id="stCircuit">0</div></div>
+      <div class="stat-card"><div class="label">累计切除广告切片</div><div class="val c-accent" id="stAds">0</div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">📺 TVBox / 影视仓 订阅地址（客户端只需填这一个）</div>
+      <div class="sub-box">
+        <span class="badge b-1080">推荐订阅</span>
+        <code id="urlTvbox">加载中...</code>
+        <button onclick="copyEl('urlTvbox')">复制</button>
+      </div>
+      <div class="sub-box">
+        <span class="badge b-720">聚合CMS</span>
+        <code id="urlCms">加载中...</code>
+        <button onclick="copyEl('urlCms')">复制</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">⚙️ 核心筛选与秒播策略</div>
+      <div class="toggles">
+        <label class="toggle-item">
+          <div><b>严格只留真 1080P</b><small>关闭则 1080P 优先、允许 720P 兜底</small></div>
+          <input type="checkbox" id="optStrict1080" onchange="saveSettings()" />
+        </label>
+        <label class="toggle-item">
+          <div><b>探测失败自动删除</b><small>测速/抓取探测失败的死源自动移除</small></div>
+          <input type="checkbox" id="optAutoDel" onchange="saveSettings()" />
+        </label>
+        <label class="toggle-item">
+          <div><b>过滤成人内容</b><small>采集/搜索/分类/详情全链路拦截成人与伦理内容</small></div>
+          <input type="checkbox" id="optBlockAdult" onchange="saveSettings()" />
+        </label>
+        <label class="toggle-item">
+          <div><b>HLS 强证据去广告</b><small>CUE/特征路径/时长指纹/异目录切除 + AES IV修复</small></div>
+          <input type="checkbox" id="optAdFilter" onchange="saveSettings()" />
+        </label>
+        <label class="toggle-item">
+          <div><b>M3U8 轻量去广代理</b><small>仅代理几十KB清单，后续TS分片直连CDN</small></div>
+          <input type="checkbox" id="optProxy" onchange="saveSettings()" />
+        </label>
+        <label class="toggle-item">
+          <div><b>首片流内存预热秒播</b><small>探源同步下首片进NAS内存，播放器零重拉</small></div>
+          <input type="checkbox" id="optWarm" onchange="saveSettings()" />
+        </label>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">➕ 添加 / 批量导入影视源</div>
+      <div class="row-form">
+        <input type="text" id="inName" placeholder="站点名称（如：非凡资源）" style="width:180px" />
+        <input type="text" id="inUrl" placeholder="CMS 接口地址（如：https://.../api.php/provide/vod/）" style="flex:1;min-width:260px" />
+        <button class="primary" onclick="addSingleSource()">添加源</button>
+      </div>
+      <div class="row-form">
+        <input type="text" id="inRemoteUrl" placeholder="或者填入远程 TVBox JSON 订阅 URL 批量导入" style="flex:1;min-width:260px" />
+        <button class="secondary" onclick="importBatch()">批量导入</button>
+      </div>
+      <textarea id="inBatch" placeholder="也可直接粘贴 TVBox JSON 配置，或每行一条「名称,CMS地址」..."></textarea>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>📡 源列表与实时质量监控（按综合得分排序）</span>
+        <span style="font-size:12px;color:var(--muted)" id="scanBadge">空闲</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>站点</th>
+              <th>状态</th>
+              <th>实测 SPS 真实画质</th>
+              <th>均耗时</th>
+              <th>综合分</th>
+              <th>已去广告</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="srcBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">🔬 在线流探测实验室（验证真 1080P SPS 解析与广告切除）</div>
+      <div class="row-form">
+        <input type="text" id="inProbeUrl" placeholder="粘贴任意 .m3u8 或 .mp4 播放链接进行实时实测..." style="flex:1;min-width:280px" />
+        <button class="primary" onclick="runProbeLab()">立即探测</button>
+      </div>
+      <div class="probe-out" id="probeOut"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>📋 实时运行与播放日志（每日 02:00 全量巡检 · 满 30 个真1080P即停 · GitHub 上限 100 源）</span>
+        <button class="danger" onclick="clearLogs()">清空日志</button>
+      </div>
+      <div class="table-wrap" style="max-height:320px;overflow-y:auto">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:110px">时间</th>
+              <th style="width:120px">模块/源</th>
+              <th style="width:110px">状态</th>
+              <th>详情</th>
+            </tr>
+          </thead>
+          <tbody id="logBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    function toast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      clearTimeout(window._tt);
+      window._tt = setTimeout(() => el.style.display = 'none', 2600);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        headers: { 'Content-Type': 'application/json' },
+        ...opts,
+      });
+      return res.json();
+    }
+
+    function fallbackCopyText(txt) {
+      const ta = document.createElement('textarea');
+      ta.value = txt;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, txt.length);
+      let ok = false;
+      try {
+        ok = document.execCommand('copy');
+      } catch (e) {
+        ok = false;
+      }
+      document.body.removeChild(ta);
+      return ok;
+    }
+
+    function copyEl(id) {
+      const txt = (document.getElementById(id).textContent || '').trim();
+      if (!txt || txt === '加载中...') return toast('地址尚未加载完成');
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(txt)
+          .then(() => toast('已复制：' + txt))
+          .catch(() => toast(fallbackCopyText(txt) ? '已复制：' + txt : '复制失败，请手动选中复制'));
+      } else {
+        toast(fallbackCopyText(txt) ? '已复制：' + txt : '复制失败，请手动选中复制');
+      }
+    }
+
+    function statusBadge(s) {
+      if (s.is_circuit_open) return `<span class="badge b-fail">熔断中 (${Math.ceil(s.cool_remaining_sec/60)}分)</span>`;
+      if (s.status === 'ready_1080p') return '<span class="badge b-1080">真1080P达标</span>';
+      if (s.status === 'ready_720p') return '<span class="badge b-720">720P兜底</span>';
+      if (s.status === 'low_res') return '<span class="badge b-low">画质未达标</span>';
+      if (s.status === 'failed') return `<span class="badge b-fail" title="${s.last_error||''}">探测失败</span>`;
+      return '<span class="badge b-pend">待检测</span>';
+    }
+
+    async function loadDashboard() {
+      const d = await api('/api/dashboard');
+      document.getElementById('stTotal').textContent = d.stats.total_sources;
+      document.getElementById('st1080').textContent = d.stats.ready_1080p;
+      document.getElementById('stCircuit').textContent = d.stats.circuit_open;
+      document.getElementById('stAds').textContent = d.stats.ads_removed_total;
+      document.getElementById('urlTvbox').textContent = d.urls.tvbox_json;
+      document.getElementById('urlCms').textContent = d.urls.super_cms;
+      document.getElementById('optStrict1080').checked = !!d.settings.strict_1080p;
+      document.getElementById('optAutoDel').checked = !!d.settings.auto_delete_failed;
+      document.getElementById('optBlockAdult').checked = d.settings.block_adult !== false;
+      document.getElementById('optAdFilter').checked = !!d.settings.enable_ad_filter;
+      document.getElementById('optProxy').checked = !!d.settings.enable_m3u8_proxy;
+      document.getElementById('optWarm').checked = !!d.settings.enable_warm_first_seg;
+
+      const scanEl = document.getElementById('scanBadge');
+      if (d.scanning) {
+        scanEl.textContent = '🔄 ' + (d.discover_message || '正在后台并发筛选测速中...');
+      } else if (d.discover_message) {
+        scanEl.textContent = d.discover_message + ` · 内存缓存 ${(d.stats.cache.warmed_bytes/1024).toFixed(0)} KB`;
+      } else {
+        scanEl.textContent = `内存预热缓存 ${(d.stats.cache.warmed_bytes/1024).toFixed(0)} KB`;
+      }
+      document.getElementById('btnScan').disabled = !!d.scanning;
+      document.getElementById('btnZoo').disabled = !!d.scanning;
+      document.getElementById('btnGh').disabled = !!d.scanning;
+
+      const tb = document.getElementById('srcBody');
+      if (!d.sources.length) {
+        tb.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px">暂无源，点击右上角「一键导入精选内置源」或在上方添加自己的 CMS 源</td></tr>';
+        return;
+      }
+      tb.innerHTML = d.sources.map(s => `
+        <tr>
+          <td>
+            <b>${s.name}</b> <span class="mono" style="color:var(--muted)">(${s.key})</span>
+            <div class="mono" style="color:var(--muted);max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${s.api_url}</div>
+          </td>
+          <td>${statusBadge(s)}</td>
+          <td class="mono">${s.last_resolution || '-'}</td>
+          <td class="mono">${s.avg_latency_ms ? Math.round(s.avg_latency_ms) + ' ms' : '-'}</td>
+          <td class="mono">${(s.score * 100).toFixed(1)}</td>
+          <td class="mono">${s.ads_removed_total || 0} 片</td>
+          <td>
+            <button onclick="testOne('${s.key}')">测速</button>
+            ${s.is_circuit_open ? `<button class="secondary" onclick="resetCircuit('${s.key}')">解封</button>` : ''}
+            <button class="danger" onclick="delSource('${s.key}')">删</button>
+          </td>
+        </tr>
+      `).join('');
+
+      const lb = document.getElementById('logBody');
+      if (d.logs && d.logs.length) {
+        lb.innerHTML = d.logs.map(l => {
+          const dt = new Date((l.ts || 0) * 1000).toLocaleTimeString('zh-CN', { hour12: false });
+          let cls = 'b-pend';
+          if (l.status === 'ready_1080p') cls = 'b-1080';
+          else if (l.status === 'failed' || l.status === 'deleted_failed') cls = 'b-fail';
+          else if (l.status === 'low_res') cls = 'b-low';
+          else if (l.status === 'info') cls = 'b-720';
+          return `<tr>
+            <td class="mono" style="color:var(--muted)">${dt}</td>
+            <td><b>${l.source_name || l.source_key}</b></td>
+            <td><span class="badge ${cls}">${l.status}</span></td>
+            <td class="mono">${l.message || ''} ${l.resolution ? '[' + l.resolution + ']' : ''} ${l.latency_ms ? l.latency_ms + 'ms' : ''}</td>
+          </tr>`;
+        }).join('');
+      } else {
+        lb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:16px">暂无日志</td></tr>';
+      }
+    }
+
+    async function saveSettings() {
+      await api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          strict_1080p: document.getElementById('optStrict1080').checked,
+          auto_delete_failed: document.getElementById('optAutoDel').checked,
+          block_adult: document.getElementById('optBlockAdult').checked,
+          enable_ad_filter: document.getElementById('optAdFilter').checked,
+          enable_m3u8_proxy: document.getElementById('optProxy').checked,
+          enable_warm_first_seg: document.getElementById('optWarm').checked,
+        })
+      });
+      toast('策略已保存并立即生效');
+      loadDashboard();
+    }
+
+    async function addSingleSource() {
+      const name = document.getElementById('inName').value.trim();
+      const api_url = document.getElementById('inUrl').value.trim();
+      if (!api_url) return toast('请先输入 CMS 接口地址');
+      await api('/api/sources', { method: 'POST', body: JSON.stringify({ name, api_url }) });
+      document.getElementById('inName').value = '';
+      document.getElementById('inUrl').value = '';
+      toast('已添加源，可点击测速或全量筛选');
+      loadDashboard();
+    }
+
+    async function importBatch() {
+      const content = document.getElementById('inBatch').value.trim();
+      const url = document.getElementById('inRemoteUrl').value.trim();
+      if (!content && !url) return toast('请输入远程 URL 或粘贴 JSON/文本');
+      const res = await api('/api/sources/import', { method: 'POST', body: JSON.stringify({ content, url }) });
+      if (res.error) return toast(res.error);
+      document.getElementById('inBatch').value = '';
+      document.getElementById('inRemoteUrl').value = '';
+      toast(`成功导入 ${res.imported} 个源`);
+      loadDashboard();
+    }
+
+    async function importPresets() {
+      const res = await api('/api/sources/presets', { method: 'POST', body: '{}' });
+      toast(`已导入 ${res.added} 个精选直链源`);
+      loadDashboard();
+    }
+
+    async function testOne(key) {
+      toast('正在实测真分辨率与去广告...');
+      await api('/api/sources/test', { method: 'POST', body: JSON.stringify({ key }) });
+      toast('测速完成');
+      loadDashboard();
+    }
+
+    async function resetCircuit(key) {
+      await api('/api/sources/reset', { method: 'POST', body: JSON.stringify({ key }) });
+      toast('已解除熔断');
+      loadDashboard();
+    }
+
+    async function delSource(key) {
+      if (!confirm('确认删除该源？')) return;
+      await api('/api/sources?key=' + encodeURIComponent(key), { method: 'DELETE' });
+      loadDashboard();
+    }
+
+    async function triggerScan() {
+      await api('/api/scan', { method: 'POST', body: '{}' });
+      toast('已启动后台全量筛选，失效源将按策略处理...');
+      loadDashboard();
+    }
+
+    async function triggerDiscover(mode) {
+      await api('/api/discover', { method: 'POST', body: JSON.stringify({ mode }) });
+      toast(mode === 'zoo' ? '正在抓取 zoo.ink 并自动筛选...' : '正在抓取 GitHub 近半年源并自动筛选...');
+      loadDashboard();
+    }
+
+    async function pruneFailed() {
+      const r = await api('/api/sources/prune-failed', { method: 'POST', body: '{}' });
+      toast(`已清理 ${r.removed || 0} 个失效源`);
+      loadDashboard();
+    }
+
+    async function clearLogs() {
+      await api('/api/logs', { method: 'DELETE' });
+      toast('日志已清空');
+      loadDashboard();
+    }
+
+    async function runProbeLab() {
+      const url = document.getElementById('inProbeUrl').value.trim();
+      if (!url) return toast('请先粘贴视频流地址');
+      const box = document.getElementById('probeOut');
+      box.style.display = 'block';
+      box.innerHTML = '正在拉取首片并解码 SPS 真实画质...';
+      const r = await api('/api/probe', { method: 'POST', body: JSON.stringify({ url }) });
+      box.innerHTML = `
+        <div><b>可播状态：</b>${r.playable ? '<span class="badge b-1080">可播</span>' : '<span class="badge b-fail">失败：' + r.reason + '</span>'}
+        &nbsp; <b>首包耗时：</b><span class="mono">${r.latency_ms} ms</span>
+        &nbsp; <b>真实画质(SPS)：</b><span class="badge ${r.is_1080p ? 'b-1080' : 'b-low'}">${r.label}</span></div>
+        <div style="margin-top:6px;color:var(--muted)">
+          类型：${r.is_hls ? 'HLS(m3u8)' : '直链'} ${r.is_encrypted ? '· AES-128加密(已解头)' : ''}
+          · 总时长：${r.total_duration_sec || 0}s
+          · 切除广告：<b>${r.ads_removed}</b> 片（${r.ads_removed_sec}s） ${r.ad_evidences && r.ad_evidences.length ? '[' + r.ad_evidences.join(', ') + ']' : ''}
+        </div>
+      `;
+    }
+
+    loadDashboard();
+    setInterval(loadDashboard, 8000);
+  </script>
+</body>
+</html>

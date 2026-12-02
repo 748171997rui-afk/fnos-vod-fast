@@ -1,0 +1,27 @@
+[
+  {
+    "stepTitle": "欢迎安装 极速影视源聚合",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "本应用运行在飞牛 NAS 原生 Python 环境中（无需 Docker），支持自由添加或批量导入影视 CMS 源，后台自动进行真 1080P（H.264/HEVC SPS）画质实测、坏源阶梯熔断、HLS 强证据去插播广告与首片流内存预热。\n\n安装完成后打开 Web 界面，复制订阅地址填入 TVBox / 影视仓即可享受几乎秒播的真 1080P 无广体验。"
+      }
+    ]
+  },
+  {
+    "stepTitle": "端口配置",
+    "items": [
+      {
+        "type": "text",
+        "field": "wizard_port",
+        "label": "Web 管理与订阅端口",
+        "initValue": "18690",
+        "description": "Web 管理面板及 TVBox 订阅服务端口（默认 18690）",
+        "rules": [
+          { "required": true, "message": "请输入端口号" },
+          { "pattern": "^[0-9]+$", "message": "端口号必须为纯数字" }
+        ]
+      }
+    ]
+  }
+]

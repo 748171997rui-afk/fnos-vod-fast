@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""
+Automated unit & integration tests for fnos-vod-fast:
+1. H.264 1920x1080 SPS decoding (with crop) + fake PNG-header MPEG-TS penetration
+2. HLS strong-evidence ad removal (CUE, PATH, FINGERPRINT, FOREIGN, safety fuse, AES-128 implicit IV fix)
+3. SharedSegmentStream concurrent producer-consumer handoff
+4. SQLite Bayesian score & tiered circuit breaker
+5. End-to-end HTTP server + /api/tvbox.json + /proxy/m3u8 + /proxy/seg
+"""
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from urllib.request import Request, urlopen
+
+SERVER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fnos-vod-fast", "app", "server")
+sys.path.insert(0, SERVER_DIR)
+
+from db import Store  # noqa: E402
+from discoverer import extract_candidate_urls_from_zoo_html, extract_cms_sources_from_config  # noqa: E402
+from hls_filter import filter_playlist  # noqa: E402
+from server import AppContext, make_handler  # noqa: E402
+from sps_parser import parse_h264_sps, parse_segment_quality, parse_ts  # noqa: E402
+from warm_cache import SharedSegmentStream, WARM_CACHE  # noqa: E402
+
+
+# Standard H.264 High Profile 1920x1080 SPS NAL body (without leading 0x67 header byte)
+# profile_idc=100(0x64), constraint=0, level=40(0x28), pic_width_in_mbs_minus1=119 (1920),
+# pic_height_in_map_units_minus1=67 (1088), crop_bottom=4 -> 1088 - 8 = 1080
+H264_1080P_SPS_NAL = bytes.fromhex("67640028acd940780227e5c044000003000400000300f03c60c658")
+
+
+def _wrap_in_ts_with_png_header(annex_b: bytes) -> bytes:
+    """Simulate a disguised PNG-header MPEG-TS segment containing video PES."""
+    png_fake = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+    pes = b"\x00\x00\x01\xe0\x00\x00\x80\x00\x00" + annex_b
+    packets = bytearray(png_fake)
+    pid = 0x0100
+    offset = 0
+    first = True
+    # Emit at least 4 TS packets so 3-packet sync detection succeeds
+    for _ in range(4):
+        chunk = pes[offset : offset + 184]
+        offset += len(chunk)
+        if len(chunk) < 184:
+            chunk = chunk + b"\xff" * (184 - len(chunk))
+        b1 = (0x40 if first else 0x00) | ((pid >> 8) & 0x1F)
+        b2 = pid & 0xFF
+        packets.extend(bytes([0x47, b1, b2, 0x10]) + chunk)
+        first = False
+    return bytes(packets)
+
+
+class TestVodFast(unittest.TestCase):
+    def test_h264_sps_1080p_and_ts_png_penetration(self):
+        q = parse_h264_sps(H264_1080P_SPS_NAL[1:])
+        self.assertEqual((q.width, q.height), (1920, 1080))
+        self.assertEqual(q.tier, "1080P")
+        self.assertTrue(q.is_1080p)
+
+        ts_bytes = _wrap_in_ts_with_png_header(b"\x00\x00\x00\x01" + H264_1080P_SPS_NAL)
+        q_ts = parse_ts(ts_bytes)
+        self.assertEqual((q_ts.width, q_ts.height), (1920, 1080))
+        self.assertEqual(parse_segment_quality(ts_bytes).tier, "1080P")
+
+    def test_hls_ad_filter_path_and_aes_iv_fix(self):
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            "#EXT-X-MEDIA-SEQUENCE:10",
+            '#EXT-X-KEY:METHOD=AES-128,URI="key.key"',
+        ]
+        # 20 normal segments + 2 ad segments in the middle
+        for i in range(10):
+            lines.append("#EXTINF:5.0,")
+            lines.append(f"seg_{i}.ts")
+        lines.append("#EXT-X-DISCONTINUITY")
+        lines.append("#EXTINF:6.0,")
+        lines.append("https://ad.example.com/video/adjump/ad1.ts")
+        lines.append("#EXTINF:6.0,")
+        lines.append("https://ad.example.com/video/adjump/ad2.ts")
+        lines.append("#EXT-X-DISCONTINUITY")
+        for i in range(10, 20):
+            lines.append("#EXTINF:5.0,")
+            lines.append(f"seg_{i}.ts")
+        lines.append("#EXT-X-ENDLIST")
+
+        res = filter_playlist(
+            "\n".join(lines),
+            base_url="https://cdn.example.com/hls/index.m3u8",
+            source_key="bfzy",
+            enable_filter=True,
+            first_seg_override_url="http://127.0.0.1:18690/proxy/seg?t=abc",
+        )
+        self.assertTrue(res.modified)
+        self.assertEqual(res.removed_segments, 2)
+        self.assertIn("PATH", res.evidences)
+        self.assertNotIn("adjump", res.text)
+        # First segment overridden to warm proxy, subsequent segments stay direct CDN
+        self.assertIn("http://127.0.0.1:18690/proxy/seg?t=abc", res.text)
+        self.assertIn("https://cdn.example.com/hls/seg_1.ts", res.text)
+        # Implicit IV explicitly injected after ad removal (seq 10+12 = 22 = 0x16)
+        self.assertIn("IV=0x00000000000000000000000000000016", res.text)
+
+    def test_hls_safety_fuse(self):
+        # If >15% of segments are marked as ads, fuse should abort removal
+        lines = ["#EXTM3U", "#EXT-X-VERSION:3"]
+        for i in range(8):
+            lines.append("#EXTINF:5.0,")
+            lines.append(f"seg_{i}.ts")
+        for i in range(3):
+            lines.append("#EXTINF:5.0,")
+            lines.append(f"/video/adjump/ad_{i}.ts")
+        lines.append("#EXT-X-ENDLIST")
+        res = filter_playlist("\n".join(lines), "https://cdn.example.com/index.m3u8")
+        self.assertFalse(res.modified)
+        self.assertEqual(res.removed_segments, 0)
+
+    def test_shared_segment_stream_handoff(self):
+        stream = SharedSegmentStream("https://cdn.example.com/0.ts")
+        stream.write(b"HELLO_")
+
+        def _finish():
+            time.sleep(0.05)
+            stream.write(b"WORLD")
+            stream.end()
+
+        t = threading.Thread(target=_finish)
+        t.start()
+        received = b"".join(stream.iter_chunks())
+        t.join()
+        self.assertEqual(received, b"HELLO_WORLD")
+
+    def test_store_scoring_and_circuit_breaker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            store.upsert_source("s1", "测试源1", "https://example.com/api")
+            # 3 consecutive failures -> circuit open
+            for _ in range(3):
+                store.record_probe_result("s1", ok=False, error="timeout")
+            s1 = store.get_source("s1")
+            self.assertTrue(s1["is_circuit_open"])
+            self.assertGreater(s1["cool_remaining_sec"], 1000)
+
+            # Recovery on success
+            store.record_probe_result("s1", ok=True, latency_ms=280, tier="1080P", resolution="1920x1080 (1080P)")
+            s1 = store.get_source("s1")
+            self.assertFalse(s1["is_circuit_open"])
+            self.assertEqual(s1["status"], "ready_1080p")
+
+    def test_auto_delete_failed_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            store.upsert_source("dead1", "失效源", "https://dead.example.com/api")
+            store.record_probe_result("dead1", ok=False, error="timeout", auto_delete_failed=True)
+            self.assertIsNone(store.get_source("dead1"))
+            logs = store.recent_logs(5)
+            self.assertEqual(logs[0]["status"], "deleted_failed")
+
+    def test_discoverer_parsers(self):
+        sample_html = (
+            '<a href="https://qist.wyfc.qzz.io/fty.json">fty</a>'
+            '<img src="https://img.alicdn.com/a.png"/>'
+            '<a href="https://tv.nxog.top/m/111.php?ou=1&amp;b=tv">nx</a>'
+            '<a href="https://raw.gitcode.com/18.json">18+</a>'
+        )
+        urls = extract_candidate_urls_from_zoo_html(sample_html)
+        self.assertIn("https://qist.wyfc.qzz.io/fty.json", urls)
+        self.assertIn("https://tv.nxog.top/m/111.php?ou=1&b=tv", urls)
+        self.assertFalse(any("alicdn" in u for u in urls))
+
+        sample_cfg = """
+        // comment
+        {
+          "urls": [{"name": "子仓", "url": "https://example.com/sub.json"}],
+          "sites": [
+            {"key": "bfzy", "name": "暴风资源", "type": 1, "api": "https://bfzyapi.com/api.php/provide/vod/?ac=list"},
+            {"key": "csp_x", "name": "爬虫", "type": 3, "api": "csp_X"},
+            {"key": "bad", "name": "18+福利", "type": 1, "api": "https://18x.example.com/api.php/provide/vod/"}
+          ]
+        }
+        """
+        srcs, subs = extract_cms_sources_from_config(sample_cfg)
+        self.assertEqual(subs, ["https://example.com/sub.json"])
+        self.assertEqual(len(srcs), 1)
+        self.assertEqual(srcs[0]["key"], "bfzy")
+        self.assertEqual(srcs[0]["api_url"], "https://bfzyapi.com/api.php/provide/vod/")
+
+    def test_http_server_and_warm_proxy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            www_dir = os.path.join(os.path.dirname(SERVER_DIR), "www")
+            ctx = AppContext(tmp, www_dir)
+            ctx.aggregator.stop_scheduler()
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(ctx))
+            httpd.ctx = ctx  # type: ignore
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # 1. Dashboard & TVBox JSON
+                with urlopen(f"{base}/api/dashboard", timeout=3) as r:
+                    dash = json.loads(r.read().decode("utf-8"))
+                    self.assertIn("urls", dash)
+                with urlopen(f"{base}/api/tvbox.json", timeout=3) as r:
+                    cfg = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(cfg["sites"][0]["key"], "fnos_fast_agg")
+
+                # 2. Warm M3U8 + Warm Segment Proxy
+                m3u8_url = "https://cdn.test/index.m3u8"
+                seg0_url = "https://cdn.test/seg0.ts"
+                sample_m3u8 = (
+                    "#EXTM3U\n#EXT-X-VERSION:3\n"
+                    "#EXTINF:5.0,\nseg0.ts\n"
+                    "#EXTINF:5.0,\nseg1.ts\n"
+                    "#EXT-X-ENDLIST\n"
+                ).encode("utf-8")
+                WARM_CACHE.put_warmed(m3u8_url, "application/vnd.apple.mpegurl", sample_m3u8, keep_on_read=True)
+                WARM_CACHE.put_warmed(seg0_url, "video/mp2t", b"WARM_TS_BYTES", keep_on_read=False)
+                tok = WARM_CACHE.register_token(m3u8_url, source_key="test")
+
+                with urlopen(f"{base}/proxy/m3u8/{tok}/index.m3u8", timeout=3) as r:
+                    proxied_m3u8 = r.read().decode("utf-8")
+                    self.assertIn("/proxy/seg/", proxied_m3u8)
+                    self.assertIn("/0.ts", proxied_m3u8)
+                    self.assertIn("https://cdn.test/seg1.ts", proxied_m3u8)
+                    seg_line = [ln for ln in proxied_m3u8.splitlines() if "/proxy/seg/" in ln][0]
+                with urlopen(seg_line, timeout=3) as r:
+                    self.assertEqual(r.read(), b"WARM_TS_BYTES")
+                # 3. HEAD request & logs API
+                with urlopen(Request(f"{base}/proxy/m3u8/{tok}/index.m3u8", method="HEAD"), timeout=3) as r:
+                    self.assertEqual(r.status, 200)
+                with urlopen(f"{base}/api/logs", timeout=3) as r:
+                    logs_data = json.loads(r.read().decode("utf-8"))
+                    self.assertGreaterEqual(len(logs_data["logs"]), 1)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

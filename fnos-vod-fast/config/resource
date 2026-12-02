@@ -1,0 +1,12 @@
+{
+  "data-share": {
+    "shares": [
+      {
+        "name": "fnos-vod-fast"
+      },
+      {
+        "name": "fnos-vod-fast/data"
+      }
+    ]
+  }
+}

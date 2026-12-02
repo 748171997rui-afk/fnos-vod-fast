@@ -1,0 +1,121 @@
+#!/bin/bash
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}"
+
+LOG_FILE="${TRIM_PKGVAR}/info.log"
+PID_FILE="${TRIM_PKGVAR}/server.pid"
+ENV_FILE="${TRIM_PKGVAR}/config.env"
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}"
+}
+
+load_env() {
+    mkdir -p "${TRIM_PKGVAR}/data"
+    if [ ! -f "${ENV_FILE}" ]; then
+        cat > "${ENV_FILE}" <<EOF
+WEB_PORT=18690
+EOF
+        chmod 600 "${ENV_FILE}"
+    fi
+    # shellcheck disable=SC1090
+    source "${ENV_FILE}"
+    WEB_PORT="${WEB_PORT:-18690}"
+}
+
+check_process() {
+    local pid="$1"
+    [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null
+}
+
+status() {
+    if [ -f "${PID_FILE}" ]; then
+        local pid
+        pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+        if check_process "${pid}"; then
+            return 0
+        fi
+        rm -f "${PID_FILE}"
+    fi
+    return 1
+}
+
+start_process() {
+    if status; then
+        return 0
+    fi
+
+    load_env
+    chmod +x "${TRIM_APPDEST}/server/server.py" 2>/dev/null || true
+
+    local py_bin
+    py_bin="$(command -v python3 || echo /usr/bin/python3)"
+    if [ ! -x "${py_bin}" ]; then
+        log_msg "ERROR: python3 not found!"
+        return 1
+    fi
+
+    log_msg "Starting fnos-vod-fast on port ${WEB_PORT}..."
+    (
+        cd "${TRIM_APPDEST}/server" || exit 1
+        export PYTHONUNBUFFERED=1
+        export WEB_PORT="${WEB_PORT}"
+        export DATA_DIR="${TRIM_PKGVAR}/data"
+        export WWW_DIR="${TRIM_APPDEST}/www"
+        exec "${py_bin}" "${TRIM_APPDEST}/server/server.py" \
+            --host 0.0.0.0 \
+            --port "${WEB_PORT}" \
+            --data-dir "${TRIM_PKGVAR}/data" \
+            --www-dir "${TRIM_APPDEST}/www" >> "${LOG_FILE}" 2>&1
+    ) &
+    printf "%s" "$!" > "${PID_FILE}"
+
+    sleep 2
+    if status; then
+        log_msg "fnos-vod-fast started successfully (PID: $(cat "${PID_FILE}"))."
+        return 0
+    else
+        log_msg "Failed to start fnos-vod-fast."
+        return 1
+    fi
+}
+
+stop_process() {
+    if [ -r "${PID_FILE}" ]; then
+        local pid
+        pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+        if check_process "${pid}"; then
+            log_msg "Stopping fnos-vod-fast (PID: ${pid})..."
+            kill -TERM "${pid}" >> "${LOG_FILE}" 2>&1 || true
+            local count=0
+            while check_process "${pid}" && [ "${count}" -lt 10 ]; do
+                sleep 1
+                count=$((count + 1))
+            done
+            if check_process "${pid}"; then
+                kill -KILL "${pid}" >> "${LOG_FILE}" 2>&1 || true
+            fi
+        fi
+        rm -f "${PID_FILE}"
+    fi
+    return 0
+}
+
+case "$1" in
+start)
+    start_process
+    ;;
+stop)
+    stop_process
+    ;;
+status)
+    if status; then
+        exit 0
+    else
+        exit 3
+    fi
+    ;;
+*)
+    exit 1
+    ;;
+esac

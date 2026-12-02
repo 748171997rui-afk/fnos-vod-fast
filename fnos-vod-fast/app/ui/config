@@ -1,0 +1,13 @@
+{
+    ".url": {
+        "fnos-vod-fast.Application": {
+            "title": "极速影视源聚合",
+            "icon": "images/icon_{0}.png",
+            "type": "iframe",
+            "protocol": "http",
+            "port": "18690",
+            "url": "/",
+            "allUsers": false
+        }
+    }
+}
