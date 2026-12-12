@@ -155,36 +155,40 @@ def _benchmark_segment(
     timeout: float = 3.5,
 ) -> Optional[Tuple[str, bytes, float, int]]:
     """Download up to max_bytes (strictly capped to ~2.2s body read) and measure sustained KB/s + TTFB ms."""
-    hdrs = {"User-Agent": DEFAULT_UA, "Accept": "*/*", "Range": f"bytes=0-{max_bytes - 1}"}
-    if headers:
-        hdrs.update(headers)
-    req = Request(seg_url, headers=hdrs, method="GET")
-    t_req = time.time()
-    try:
-        with urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
-            code = getattr(resp, "status", 200)
-            if code < 200 or code >= 300:
-                return None
-            ct = resp.headers.get("Content-Type", "")
-            buf = bytearray()
-            t_first = 0.0
-            deadline = time.time() + 2.2
-            while len(buf) < max_bytes and time.time() < deadline:
-                chunk = resp.read(min(32768, max_bytes - len(buf)))
-                if not chunk:
-                    break
-                if t_first == 0.0:
-                    t_first = time.time()
-                buf.extend(chunk)
-            if not buf:
-                return None
-            t_end = time.time()
-            ttfb_ms = int(((t_first or t_end) - t_req) * 1000)
-            elapsed_read = max(0.02, t_end - t_req)
-            speed_kbps = round((len(buf) / 1024.0) / elapsed_read, 1)
-            return ct, bytes(buf), speed_kbps, ttfb_ms
-    except Exception:
-        return None
+    for use_range in (True, False):
+        hdrs = {"User-Agent": DEFAULT_UA, "Accept": "*/*"}
+        if use_range:
+            hdrs["Range"] = f"bytes=0-{max_bytes - 1}"
+        if headers:
+            hdrs.update(headers)
+        req = Request(seg_url, headers=hdrs, method="GET")
+        t_req = time.time()
+        try:
+            with urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+                code = getattr(resp, "status", 200)
+                if code < 200 or code >= 300:
+                    continue
+                ct = resp.headers.get("Content-Type", "")
+                buf = bytearray()
+                t_first = 0.0
+                deadline = time.time() + 2.2
+                while len(buf) < max_bytes and time.time() < deadline:
+                    chunk = resp.read(min(32768, max_bytes - len(buf)))
+                    if not chunk:
+                        break
+                    if t_first == 0.0:
+                        t_first = time.time()
+                    buf.extend(chunk)
+                if not buf:
+                    continue
+                t_end = time.time()
+                ttfb_ms = int(((t_first or t_end) - t_req) * 1000)
+                elapsed_read = max(0.02, t_end - t_req)
+                speed_kbps = round((len(buf) / 1024.0) / elapsed_read, 1)
+                return ct, bytes(buf), speed_kbps, ttfb_ms
+        except Exception:
+            continue
+    return None
 
 
 def _probe_and_warm_segment(
@@ -301,6 +305,16 @@ def probe_url(
         return ProbeResult(False, 0, "not direct stream url")
 
     if not is_hls_url(url):
+        if mode == "benchmark":
+            bm = _benchmark_segment(url, headers=headers, max_bytes=BENCHMARK_BYTES, timeout=timeout)
+            elapsed = int((time.time() - start_ts) * 1000)
+            if not bm:
+                return ProbeResult(False, elapsed, "direct stream unreachable")
+            ct, data, speed_kbps, _ttfb = bm
+            if _looks_like_html(ct, data):
+                return ProbeResult(False, elapsed, "response is html")
+            q = parse_segment_quality(data)
+            return ProbeResult(True, elapsed, "ok", quality=q, resolved_play_url=url, is_hls=False, speed_kbps=speed_kbps)
         fetched = http_fetch_bytes(url, headers=headers, max_bytes=LIGHT_RANGE_BYTES, use_range=True, timeout=timeout)
         elapsed = int((time.time() - start_ts) * 1000)
         if not fetched or not fetched[2]:

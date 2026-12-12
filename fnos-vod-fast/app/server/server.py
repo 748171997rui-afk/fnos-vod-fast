@@ -309,7 +309,7 @@ def make_handler(ctx: AppContext):
                 return
 
             if path == "/api/scan":
-                threading.Thread(target=ctx.aggregator.scan_all_sources, daemon=True).start()
+                threading.Thread(target=ctx.aggregator.scan_all_sources, kwargs={"force_full": True}, daemon=True).start()
                 self._send_json({"ok": True, "scanning": True})
                 return
 
