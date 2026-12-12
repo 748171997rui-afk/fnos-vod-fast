@@ -353,7 +353,7 @@ def probe_url(
         if not media_text.startswith("#EXTM3U"):
             return ProbeResult(False, int((time.time() - start_ts) * 1000), "invalid sub-playlist")
 
-    if mode == "warm":
+    if mode in ("warm", "light"):
         WARM_CACHE.put_warmed(media_url, ct or "application/vnd.apple.mpegurl", raw_bytes, keep_on_read=True, final_url=media_url)
         if url != media_url:
             WARM_CACHE.put_warmed(url, ct or "application/vnd.apple.mpegurl", raw_bytes, keep_on_read=True, final_url=media_url)

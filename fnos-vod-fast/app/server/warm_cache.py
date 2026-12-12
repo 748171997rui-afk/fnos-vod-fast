@@ -116,6 +116,20 @@ class WarmMediaCache:
         self._active_flows: Dict[str, SharedSegmentStream] = {}
         # Token registry prevents open-proxy SSRF: only URLs registered by our aggregator/filter can be proxied
         self._tokens: "OrderedDict[str, Tuple[str, str, float]]" = OrderedDict()  # token -> (url, source_key, expire_at)
+        self._next_ep: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()  # token -> (next_ep_url, source_key)
+
+    def set_next_episode(self, token: str, next_url: str, source_key: str = "") -> None:
+        if not token or not next_url:
+            return
+        with self._lock:
+            self._next_ep[token] = (next_url, source_key)
+            self._next_ep.move_to_end(token)
+            while len(self._next_ep) > 2048:
+                self._next_ep.popitem(last=False)
+
+    def get_next_episode(self, token: str) -> Optional[Tuple[str, str]]:
+        with self._lock:
+            return self._next_ep.get(token)
 
     def register_token(self, url: str, source_key: str = "", ttl_sec: float = 3600.0) -> str:
         token = hashlib.sha256(f"{source_key}|{url}".encode("utf-8")).hexdigest()[:24]

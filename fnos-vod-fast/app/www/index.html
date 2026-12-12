@@ -184,8 +184,12 @@
           <input type="checkbox" id="optProxy" onchange="saveSettings()" />
         </label>
         <label class="toggle-item">
-          <div><b>首片流内存预热秒播</b><small>局域网自动内存接管首片；外网/CF Tunnel自动直连省带宽</small></div>
+          <div><b>首片流内存预热秒播</b><small>局域网自动预热前2片与下一集；外网仅缓存清单省带宽</small></div>
           <input type="checkbox" id="optWarm" onchange="saveSettings()" />
+        </label>
+        <label class="toggle-item">
+          <div><b>首页豆瓣热播海报墙</b><small>热门电影/剧集/综艺/动漫高清海报墙，点击直达极速源</small></div>
+          <input type="checkbox" id="optDouban" onchange="saveSettings()" />
         </label>
       </div>
       <div class="row-form" style="margin-top:12px;margin-bottom:8px;align-items:center">
@@ -252,7 +256,7 @@
 
     <div class="card">
       <div class="card-title">
-        <span>📋 实时运行与播放日志（每日 02:00 全量巡检 · 满 30 个真1080P即停 · GitHub 上限 100 源）</span>
+        <span>📋 实时运行与播放日志（每日 02:00 全量巡检 · 20:30 晚高峰 Top15 复测 · 1.8s 极速搜索）</span>
         <button class="danger" onclick="clearLogs()">清空日志</button>
       </div>
       <div class="table-wrap" style="max-height:320px;overflow-y:auto">
@@ -363,6 +367,7 @@
       document.getElementById('optAdFilter').checked = !!d.settings.enable_ad_filter;
       document.getElementById('optProxy').checked = !!d.settings.enable_m3u8_proxy;
       document.getElementById('optWarm').checked = !!d.settings.enable_warm_first_seg;
+      document.getElementById('optDouban').checked = d.settings.enable_douban_home !== false;
       const pubEl = document.getElementById('inPublicBase');
       if (document.activeElement !== pubEl) pubEl.value = d.settings.public_base_url || '';
       const tokEl = document.getElementById('inAccessToken');
@@ -449,6 +454,7 @@
           enable_ad_filter: document.getElementById('optAdFilter').checked,
           enable_m3u8_proxy: document.getElementById('optProxy').checked,
           enable_warm_first_seg: document.getElementById('optWarm').checked,
+          enable_douban_home: document.getElementById('optDouban').checked,
           public_base_url: document.getElementById('inPublicBase').value.trim(),
           access_token: document.getElementById('inAccessToken').value.trim(),
           top_fast_limit: Math.max(1, parseInt(document.getElementById('inTopLimit').value || '8', 10)),

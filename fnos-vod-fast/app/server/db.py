@@ -29,6 +29,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "enable_ad_filter": True,      # HLS strong-evidence ad removal
     "enable_m3u8_proxy": True,     # Proxy M3U8 text through NAS for ad removal + warm first segment
     "enable_warm_first_seg": True, # Pre-warm first .ts segment into NAS RAM for instant playback
+    "enable_douban_home": True,    # Use Douban hot movie/TV wall on home page
     "target_1080p_count": 15,      # Stop probing once this many ultra-fast 1080P sources exist
     "top_fast_limit": 8,           # Only expose & use the fastest Top N sources
     "github_max_sources": 100,     # Stop GitHub discovery once this many sources collected
@@ -259,8 +260,12 @@ class Store:
         hdr_json = json.dumps(headers or {}, ensure_ascii=False)
         now = time.time()
         with self._lock, self._conn() as conn:
-            existing = conn.execute("SELECT id FROM sources WHERE key = ?", (key,)).fetchone()
+            existing = conn.execute(
+                "SELECT key FROM sources WHERE key = ? OR lower(api_url) = lower(?)",
+                (key, api_url),
+            ).fetchone()
             if existing:
+                key = existing["key"]
                 conn.execute(
                     "UPDATE sources SET name=?, api_url=?, headers_json=?, enabled=? WHERE key=?",
                     (name, api_url, hdr_json, 1 if enabled else 0, key),

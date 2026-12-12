@@ -30,6 +30,7 @@ from urllib.request import Request, urlopen
 
 from db import Store
 from discoverer import discover_from_github_recent, discover_from_zoo
+from douban import douban_classes, fetch_douban_page
 from stream_probe import DEFAULT_UA, ProbeResult, is_direct_stream_url, is_hls_url, probe_url
 from warm_cache import WARM_CACHE
 
@@ -125,6 +126,7 @@ class VodAggregator:
         self.discover_message = ""
         self._class_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
         self._detail_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._search_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._stop_event = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
 
@@ -142,36 +144,74 @@ class VodAggregator:
         self._stop_event.set()
 
     def _scheduler_loop(self) -> None:
-        """Run a full scan every day at 02:00 AM local time."""
+        """Run daily 02:00 AM full scan AND daily 20:30 evening-peak Top-15 lightweight re-benchmark."""
         while not self._stop_event.is_set():
             settings = self.store.get_settings()
-            target_hour = int(settings.get("daily_scan_hour", 2) or 2) % 24
+            full_hour = int(settings.get("daily_scan_hour", 2) or 2) % 24
             now = datetime.now()
-            next_run = now.replace(hour=target_hour, minute=0, second=0, microsecond=0)
-            if next_run <= now:
-                next_run += timedelta(days=1)
+
+            next_full = now.replace(hour=full_hour, minute=0, second=0, microsecond=0)
+            if next_full <= now:
+                next_full += timedelta(days=1)
+
+            next_peak = now.replace(hour=20, minute=30, second=0, microsecond=0)
+            if next_peak <= now:
+                next_peak += timedelta(days=1)
+
+            if next_peak < next_full:
+                next_run, kind = next_peak, "peak"
+                label = "晚高峰 Top15 带宽复测"
+            else:
+                next_run, kind = next_full, "full"
+                label = "每日凌晨全量测速"
+
             wait_sec = max(10.0, (next_run - now).total_seconds())
             self.store.add_log(
                 "scheduler",
                 "定时巡检",
                 "info",
-                f"下次凌晨全量测速时间：{next_run.strftime('%Y-%m-%d %H:%M:%S')}",
+                f"下次任务（{label}）：{next_run.strftime('%Y-%m-%d %H:%M:%S')}",
             )
             if self._stop_event.wait(wait_sec):
                 return
             try:
-                self.store.add_log("scheduler", "定时巡检", "info", "开始执行每日凌晨 02:00 全量测速")
-                self.scan_all_sources(force_full=True)
+                self.store.add_log("scheduler", "定时巡检", "info", f"开始执行 {label}")
+                if kind == "peak":
+                    self.scan_top_peak(limit=15)
+                else:
+                    self.scan_all_sources(force_full=True)
             except Exception as exc:
                 self.store.add_log("scheduler", "定时巡检", "failed", f"定时巡检异常: {exc}")
 
+    def scan_top_peak(self, limit: int = 15) -> List[Dict[str, Any]]:
+        """Evening-peak (20:30) lightweight re-benchmark of Top N sources without deleting on temporary slowness."""
+        if not self._scan_lock.acquire(blocking=False):
+            return self.store.list_sources()
+        self._scanning = True
+        try:
+            top_sources = [s for s in self.store.list_sources() if s["enabled"]][:limit]
+            if not top_sources:
+                return []
+            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="peak-scan") as pool:
+                futs = [pool.submit(self.probe_single_source, s, False) for s in top_sources]
+                for f in as_completed(futs):
+                    try:
+                        f.result()
+                    except Exception:
+                        pass
+            self.store.add_log("scheduler", "晚高峰复测", "info", f"晚高峰 Top {len(top_sources)} 带宽复测完成，已按晚高峰实测速度重排")
+            return self.store.list_sources()
+        finally:
+            self._scanning = False
+            self._scan_lock.release()
+
     # ---------------- Background Screening ----------------
 
-    def probe_single_source(self, source: Dict[str, Any]) -> Dict[str, Any]:
+    def probe_single_source(self, source: Dict[str, Any], allow_auto_delete: bool = True) -> Dict[str, Any]:
         settings = self.store.get_settings()
         timeout = float(settings.get("probe_timeout_sec", 3.5))
         strict_1080p = bool(settings.get("strict_1080p", True))
-        auto_delete_failed = bool(settings.get("auto_delete_failed", True))
+        auto_delete_failed = bool(settings.get("auto_delete_failed", True)) and allow_auto_delete
         enable_ad = bool(settings.get("enable_ad_filter", True))
         min_dur = int(settings.get("min_vod_duration_sec", 90))
         min_speed_kbps = float(settings.get("min_speed_kbps", 0) or 0)
@@ -457,8 +497,11 @@ class VodAggregator:
 
     # ---------------- Live Super-CMS Gateway (/api/cms) ----------------
 
-    def _encode_id(self, source_key: str, vod_id: str, title: str) -> str:
-        payload = json.dumps({"s": source_key, "i": str(vod_id), "t": title}, ensure_ascii=False)
+    def _encode_id(self, source_key: str, vod_id: str, title: str, cover: str = "") -> str:
+        obj = {"s": source_key, "i": str(vod_id), "t": title}
+        if cover:
+            obj["p"] = cover
+        payload = json.dumps(obj, ensure_ascii=False)
         return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
 
     def _decode_id(self, encoded: str) -> Optional[Dict[str, str]]:
@@ -510,7 +553,38 @@ class VodAggregator:
         return out
 
     def _cms_list(self, pg: int, only_site: str, type_id: str = "") -> Dict[str, Any]:
-        block_adult = bool(self.store.get_settings().get("block_adult", True))
+        settings = self.store.get_settings()
+        block_adult = bool(settings.get("block_adult", True))
+        enable_douban = bool(settings.get("enable_douban_home", True))
+
+        # Douban Hot Movie/TV Wall for aggregated home & Douban category tabs
+        if not only_site and enable_douban and (not type_id or type_id.startswith("db_")):
+            db_items = fetch_douban_page(type_id=type_id, pg=pg, page_size=20, timeout=4.5)
+            if db_items:
+                out_list = []
+                for it in db_items:
+                    if block_adult and is_adult_content(it["title"], it["type_name"]):
+                        continue
+                    out_list.append(
+                        {
+                            "vod_id": self._encode_id("douban", it["id"], it["title"], cover=it["cover"]),
+                            "vod_name": it["title"],
+                            "vod_pic": it["cover"],
+                            "vod_remarks": it["rate"],
+                            "type_name": it["type_name"],
+                        }
+                    )
+                return {
+                    "code": 1,
+                    "msg": "ok",
+                    "page": pg,
+                    "pagecount": 20,
+                    "limit": len(out_list),
+                    "total": 400,
+                    "list": out_list,
+                    "class": douban_classes() if (pg == 1 and not type_id) else [],
+                }
+
         sources = self._healthy_sources(only_site)
         if not sources:
             return {"code": 1, "msg": "no sources", "page": pg, "pagecount": 1, "limit": 20, "total": 0, "list": [], "class": []}
@@ -562,6 +636,13 @@ class VodAggregator:
         block_adult = bool(self.store.get_settings().get("block_adult", True))
         if block_adult and is_adult_content(wd):
             return {"code": 1, "msg": "blocked", "page": 1, "pagecount": 1, "limit": 0, "total": 0, "list": []}
+
+        cache_key = f"{only_site}|{wd.lower()}"
+        now_ts = time.time()
+        cached = self._search_cache.get(cache_key)
+        if cached and cached[0] > now_ts:
+            return cached[1]
+
         top_limit = max(1, int(self.store.get_settings().get("top_fast_limit", 8) or 8))
         sources = self._healthy_sources(only_site)[:top_limit]
         if not sources:
@@ -571,10 +652,9 @@ class VodAggregator:
         by_norm: Dict[str, Dict[str, Any]] = {}
 
         def _search_one(src: Dict[str, Any]) -> List[Dict[str, Any]]:
-            # Use ac=detail so MacCMS returns vod_pic posters!
-            data = _cms_request(src["api_url"], {"ac": "detail", "wd": wd}, headers=src.get("headers"), timeout=3.8)
+            data = _cms_request(src["api_url"], {"ac": "detail", "wd": wd}, headers=src.get("headers"), timeout=2.2)
             if not data or not isinstance(data.get("list"), list) or not data["list"]:
-                data = _cms_request(src["api_url"], {"ac": "list", "wd": wd}, headers=src.get("headers"), timeout=3.0)
+                data = _cms_request(src["api_url"], {"ac": "list", "wd": wd}, headers=src.get("headers"), timeout=1.8)
             if not data or not isinstance(data.get("list"), list):
                 return []
             items = []
@@ -598,20 +678,31 @@ class VodAggregator:
                 )
             return items
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        t_start = time.time()
+        all_hits: List[Dict[str, Any]] = []
+        responded = 0
+        pool = ThreadPoolExecutor(max_workers=min(8, max(1, len(sources))))
+        try:
             futs = [pool.submit(_search_one, s) for s in sources]
-            all_hits: List[Dict[str, Any]] = []
-            for f in as_completed(futs):
-                try:
-                    all_hits.extend(f.result())
-                except Exception:
-                    pass
+            try:
+                # Early-return search: cap wait at 1.8s, or exit early once >=4 sources returned >=6 hits!
+                for f in as_completed(futs, timeout=1.8):
+                    responded += 1
+                    try:
+                        all_hits.extend(f.result())
+                    except Exception:
+                        pass
+                    if responded >= 4 and len(all_hits) >= 6 and (time.time() - t_start) >= 0.7:
+                        break
+            except Exception:
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
         all_hits.sort(key=lambda x: (-x["_exact"], -x["_score"]))
         for h in all_hits:
             norm = re.sub(r"\W+", "", h["vod_name"].lower())
             if not only_site and norm in by_norm:
-                # Backfill missing poster from another source with the same title
                 if not by_norm[norm]["vod_pic"] and h["vod_pic"]:
                     by_norm[norm]["vod_pic"] = h["vod_pic"]
                 continue
@@ -621,8 +712,14 @@ class VodAggregator:
                 by_norm[norm] = h
             results.append(h)
 
-        self.store.add_log("cms", "聚合搜索", "info", f"搜索「{wd}」命中 {len(results)} 条结果")
-        return {"code": 1, "msg": "ok", "page": 1, "pagecount": 1, "limit": len(results), "total": len(results), "list": results}
+        elapsed_ms = int((time.time() - t_start) * 1000)
+        self.store.add_log("cms", "极速搜索", "info", f"搜索「{wd}」耗时 {elapsed_ms}ms，命中 {len(results)} 条结果", latency_ms=elapsed_ms)
+        resp_obj = {"code": 1, "msg": "ok", "page": 1, "pagecount": 1, "limit": len(results), "total": len(results), "list": results}
+        if results:
+            if len(self._search_cache) > 128:
+                self._search_cache.clear()
+            self._search_cache[cache_key] = (time.time() + 120.0, resp_obj)
+        return resp_obj
 
     def _rewrite_play_url(self, raw_url: str, source_key: str, base_url: str, enable_proxy: bool) -> str:
         if not enable_proxy or not is_hls_url(raw_url):
@@ -657,41 +754,49 @@ class VodAggregator:
         src_key = decoded["s"]
         vod_id = decoded["i"]
         title = decoded.get("t", "")
+        douban_cover = decoded.get("p", "")
 
-        sources = self._healthy_sources(only_site)
+        top_limit = max(1, int(settings.get("top_fast_limit", 8) or 8))
+        sources = self._healthy_sources(only_site)[:top_limit]
         src_map = {s["key"]: s for s in sources}
-        if src_key not in src_map:
+        if src_key != "douban" and src_key not in src_map:
             s_direct = self.store.get_source(src_key)
             if s_direct:
                 src_map[src_key] = s_direct
 
-        # Fetch primary source AND up to 3 other fastest healthy sources in ONE parallel batch!
+        # Fetch primary source AND other fastest healthy sources in ONE parallel batch!
+        # When clicked from Douban home wall (src_key == "douban"), race top 6 fastest sources by title!
         candidates: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
         fetch_futs = []
-        pool = ThreadPoolExecutor(max_workers=5)
+        norm_title = re.sub(r"\W+", "", title.lower())
+        pool = ThreadPoolExecutor(max_workers=6)
         try:
-            if src_key in src_map:
+            if src_key != "douban" and src_key in src_map:
                 s0 = src_map[src_key]
                 fetch_futs.append(
                     pool.submit(
-                        lambda: (s0, (_cms_request(s0["api_url"], {"ac": "detail", "ids": vod_id}, headers=s0.get("headers"), timeout=2.8) or {}).get("list"))
+                        lambda: (s0, (_cms_request(s0["api_url"], {"ac": "detail", "ids": vod_id}, headers=s0.get("headers"), timeout=2.5) or {}).get("list"))
                     )
                 )
             if not only_site and title:
-                other_srcs = [s for s in sources if s["key"] != src_key][:3]
+                other_srcs = [s for s in sources if s["key"] != src_key][: (6 if src_key == "douban" else 3)]
                 for os_src in other_srcs:
                     def _fetch_same(s=os_src):
                         sd = _cms_request(s["api_url"], {"ac": "detail", "wd": title}, headers=s.get("headers"), timeout=2.2)
                         if not sd or not isinstance(sd.get("list"), list):
                             return s, None
-                        for it in sd["list"][:5]:
-                            if (it.get("vod_name") or "").strip().lower() == title.strip().lower():
+                        best = None
+                        for it in sd["list"][:6]:
+                            cand_t = (it.get("vod_name") or "").strip()
+                            if cand_t.lower() == title.strip().lower() or re.sub(r"\W+", "", cand_t.lower()) == norm_title:
                                 return s, [it]
-                        return s, None
+                            if best is None and norm_title and norm_title in re.sub(r"\W+", "", cand_t.lower()):
+                                best = it
+                        return s, ([best] if best else None)
                     fetch_futs.append(pool.submit(_fetch_same))
 
             try:
-                for f in as_completed(fetch_futs, timeout=3.0):
+                for f in as_completed(fetch_futs, timeout=2.6):
                     try:
                         s_obj, lst = f.result()
                         if isinstance(lst, list) and lst:
@@ -713,6 +818,7 @@ class VodAggregator:
         # Rank candidate lines immediately by pre-measured real bandwidth & quality score (NO blocking probe!)
         # and fire async background WARM pre-fetching of the #1 line's M3U8 + Seg0 + Seg1 into NAS RAM!
         ranked_lines: List[Tuple[float, float, str, str, Dict[str, Any], str]] = []
+        seen_ep_urls = set()
         for s, item in candidates:
             lines = parse_cms_play_lines(item.get("vod_play_from", ""), item.get("vod_play_url", ""))
             src_spd = float(s.get("avg_speed_kbps") or 0)
@@ -722,11 +828,19 @@ class VodAggregator:
             for flag, eps in lines[:2]:
                 if not is_direct_stream_url(eps[0][1]):
                     continue
+                if eps[0][1] in seen_ep_urls:
+                    continue
+                seen_ep_urls.add(eps[0][1])
                 label = f"{s['name']}-{tier_txt}{spd_txt}"
-                rewritten = "#".join(
-                    f"{en}${self._rewrite_play_url(eu, s['key'], base, enable_proxy)}"
-                    for en, eu in eps
-                )
+                ep_parts = []
+                for idx_ep, (en, eu) in enumerate(eps):
+                    rw = self._rewrite_play_url(eu, s["key"], base, enable_proxy)
+                    # Register next-episode pre-warm link (episode N -> episode N+1)
+                    if enable_proxy and idx_ep + 1 < len(eps) and "/proxy/m3u8/" in rw and is_hls_url(eps[idx_ep + 1][1]):
+                        tok_ep = rw.split("/proxy/m3u8/", 1)[1].split("/", 1)[0]
+                        WARM_CACHE.set_next_episode(tok_ep, eps[idx_ep + 1][1], s["key"])
+                    ep_parts.append(f"{en}${rw}")
+                rewritten = "#".join(ep_parts)
                 ranked_lines.append((-src_spd, -src_score, label, rewritten, s, eps[0][1]))
 
         ranked_lines.sort(key=lambda x: (x[0], x[1]))
@@ -750,7 +864,8 @@ class VodAggregator:
 
         base_item = dict(candidates[0][1])
         base_item["vod_id"] = req_id
-        base_item["vod_pic"] = fix_pic_url(base_item.get("vod_pic", ""), candidates[0][0]["api_url"])
+        cms_pic = fix_pic_url(base_item.get("vod_pic", ""), candidates[0][0]["api_url"])
+        base_item["vod_pic"] = douban_cover or cms_pic
 
         if ranked_lines:
             base_item["vod_play_from"] = "$$$".join(x[2] for x in ranked_lines)

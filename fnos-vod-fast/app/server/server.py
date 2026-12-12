@@ -214,6 +214,19 @@ def make_handler(ctx: AppContext):
                 self._handle_proxy_key(tok)
                 return
 
+            if path == "/api/tvbox.json":
+                cfg = ctx.aggregator.build_tvbox_config(self._base_url())
+                self._send_json(cfg)
+                return
+            if path == "/api/cms" or path.startswith("/api/cms/site/"):
+                if path.startswith("/api/cms/site/"):
+                    site_key = path[len("/api/cms/site/") :].strip("/")
+                    if site_key:
+                        qs["site"] = site_key
+                res = ctx.aggregator.handle_cms(qs, self._base_url())
+                self._send_json(res)
+                return
+
             if not self._check_auth(qs):
                 return
 
@@ -226,24 +239,6 @@ def make_handler(ctx: AppContext):
             if path == "/api/logs":
                 limit = int(qs.get("limit") or "80")
                 self._send_json({"logs": ctx.store.recent_logs(min(limit, 300))})
-                return
-            if path == "/api/tvbox.json":
-                cfg = ctx.aggregator.build_tvbox_config(self._base_url())
-                tok = (ctx.store.get_settings().get("access_token") or "").strip()
-                if tok:
-                    for s in cfg.get("sites", []):
-                        if isinstance(s, dict) and s.get("api") and "/api/cms" in s["api"]:
-                            # Put token in URL path (NO '?') so TVBox appending '?ac=detail&ids=...' never breaks!
-                            s["api"] = s["api"].replace("/api/cms", f"/api/t/{tok}/cms", 1)
-                self._send_json(cfg)
-                return
-            if path == "/api/cms" or path.startswith("/api/cms/site/"):
-                if path.startswith("/api/cms/site/"):
-                    site_key = path[len("/api/cms/site/") :].strip("/")
-                    if site_key:
-                        qs["site"] = site_key
-                res = ctx.aggregator.handle_cms(qs, self._base_url())
-                self._send_json(res)
                 return
 
             self._send_json({"error": "not found"}, status=404)
@@ -430,8 +425,8 @@ def make_handler(ctx: AppContext):
                         "cache": WARM_CACHE.stats(),
                     },
                     "urls": {
-                        "tvbox_json": f"{base}/api/tvbox.json{tok_q}",
-                        "super_cms": f"{base}/api/cms{tok_q}",
+                        "tvbox_json": f"{base}/api/tvbox.json",
+                        "super_cms": f"{base}/api/cms",
                     },
                     "settings": settings,
                     "sources": sources,
@@ -457,7 +452,7 @@ def make_handler(ctx: AppContext):
                 media_url = warmed.final_url or url
                 raw_text = warmed.data.decode("utf-8", errors="ignore")
             else:
-                fetched = http_fetch_bytes(url, max_bytes=512 * 1024, timeout=max(timeout, 6.0))
+                fetched = http_fetch_bytes(url, max_bytes=512 * 1024, timeout=4.5)
                 if not fetched:
                     ctx.store.add_log("proxy", source_key or "播放代理", "failed", f"上游 M3U8 拉取失败: {url[:100]}")
                     self._send_json({"error": "upstream m3u8 failed"}, status=502)
@@ -467,7 +462,7 @@ def make_handler(ctx: AppContext):
                 if is_master_playlist(raw_text):
                     sub_url = select_best_variant(raw_text, media_url, prefer_1080p=True)
                     if sub_url:
-                        sub = http_fetch_bytes(sub_url, max_bytes=512 * 1024, timeout=max(timeout, 6.0))
+                        sub = http_fetch_bytes(sub_url, max_bytes=512 * 1024, timeout=4.5)
                         if sub:
                             media_url, _, raw_bytes = sub
                             raw_text = raw_bytes.decode("utf-8", errors="ignore").lstrip("\ufeff")
@@ -514,6 +509,26 @@ def make_handler(ctx: AppContext):
                 f"下发 M3U8 成功（总分片 {final_res.total_segments}，去广 {final_res.removed_segments}，首片预热={'命中' if first_override else '直连'}）",
                 ads_removed=final_res.removed_segments,
             )
+
+            # Silent background pre-warm of Next Episode (episode N+1) for instant binge-watching!
+            nxt = WARM_CACHE.get_next_episode(token)
+            if nxt:
+                nxt_url, nxt_src = nxt
+                if not WARM_CACHE.get_warmed(nxt_url, evict_large=False):
+                    nxt_mode = "warm" if use_warm_seg else "light"
+                    threading.Thread(
+                        target=probe_url,
+                        kwargs={
+                            "url": nxt_url,
+                            "source_key": nxt_src,
+                            "mode": nxt_mode,
+                            "enable_ad_filter": enable_ad,
+                            "min_vod_duration_sec": int(settings.get("min_vod_duration_sec", 90)),
+                            "timeout": max(timeout, 4.0),
+                        },
+                        daemon=True,
+                    ).start()
+
             self._send_bytes(final_res.text.encode("utf-8"), "application/vnd.apple.mpegurl; charset=utf-8")
 
         def _handle_proxy_key(self, token: str) -> None:
