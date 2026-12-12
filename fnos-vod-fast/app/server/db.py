@@ -34,8 +34,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "github_max_sources": 100,     # Stop GitHub discovery once this many sources collected
     "daily_scan_hour": 2,          # Daily full scan hour (02:00 local time)
     "probe_timeout_sec": 3.5,      # HTTP probe timeout
-    "min_speed_kbps": 1500,        # Minimum sustained bandwidth (KB/s, default 1.5MB/s)
-    "max_seek_ms": 800,            # Maximum mid-segment seek latency (ms)
+    "min_speed_kbps": 0,           # Optional hard floor (KB/s); 0 = rank all playable 1080P and pick fastest Top N
+    "max_seek_ms": 0,              # Optional max seek latency (ms); 0 = rank by seek speed without hard drop
     "min_vod_duration_sec": 90,    # Block fake short VOD clips (<90s)
     "public_base_url": "",         # Optional override e.g. https://tv.rui.kdns.fr
     "access_token": "",            # Optional token to protect Web UI & APIs on public internet

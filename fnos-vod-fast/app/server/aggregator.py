@@ -174,8 +174,8 @@ class VodAggregator:
         auto_delete_failed = bool(settings.get("auto_delete_failed", True))
         enable_ad = bool(settings.get("enable_ad_filter", True))
         min_dur = int(settings.get("min_vod_duration_sec", 90))
-        min_speed_kbps = float(settings.get("min_speed_kbps", 1500) or 0)
-        max_seek_ms = int(settings.get("max_seek_ms", 800) or 0)
+        min_speed_kbps = float(settings.get("min_speed_kbps", 0) or 0)
+        max_seek_ms = int(settings.get("max_seek_ms", 0) or 0)
 
         block_adult = bool(settings.get("block_adult", True))
         if block_adult and is_adult_content(source.get("name", ""), "", source.get("api_url", "")):
@@ -268,13 +268,15 @@ class VodAggregator:
                 avg_seg_sec=best_probe.avg_seg_sec,
             )
         else:
+            # Never auto-delete a source that failed only because of optional speed/seek threshold
+            is_threshold_only = ("带宽不足" in last_err) or ("拖条延迟过高" in last_err)
             self.store.record_probe_result(
                 source["key"],
                 ok=False,
                 latency_ms=int((time.time() - t0) * 1000),
                 error=last_err,
                 strict_1080p=strict_1080p,
-                auto_delete_failed=auto_delete_failed,
+                auto_delete_failed=(auto_delete_failed and not is_threshold_only),
             )
         return self.store.get_source(source["key"]) or {"key": source["key"], "deleted": True}
 

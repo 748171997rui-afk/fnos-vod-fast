@@ -370,9 +370,9 @@
       const topEl = document.getElementById('inTopLimit');
       if (document.activeElement !== topEl) topEl.value = d.settings.top_fast_limit ?? 8;
       const spdEl = document.getElementById('inMinSpeed');
-      if (document.activeElement !== spdEl) spdEl.value = d.settings.min_speed_kbps ?? 1500;
+      if (document.activeElement !== spdEl) spdEl.value = d.settings.min_speed_kbps ?? 0;
       const seekEl = document.getElementById('inMaxSeek');
-      if (document.activeElement !== seekEl) seekEl.value = d.settings.max_seek_ms ?? 800;
+      if (document.activeElement !== seekEl) seekEl.value = d.settings.max_seek_ms ?? 0;
 
       const scanEl = document.getElementById('scanBadge');
       if (d.scanning) {
@@ -452,8 +452,8 @@
           public_base_url: document.getElementById('inPublicBase').value.trim(),
           access_token: document.getElementById('inAccessToken').value.trim(),
           top_fast_limit: Math.max(1, parseInt(document.getElementById('inTopLimit').value || '8', 10)),
-          min_speed_kbps: Math.max(0, parseInt(document.getElementById('inMinSpeed').value || '1500', 10)),
-          max_seek_ms: Math.max(0, parseInt(document.getElementById('inMaxSeek').value || '800', 10)),
+          min_speed_kbps: Math.max(0, parseInt(document.getElementById('inMinSpeed').value || '0', 10)),
+          max_seek_ms: Math.max(0, parseInt(document.getElementById('inMaxSeek').value || '0', 10)),
         })
       });
       const newTok = document.getElementById('inAccessToken').value.trim();

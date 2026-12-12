@@ -183,7 +183,11 @@ def _benchmark_segment(
                     continue
                 t_end = time.time()
                 ttfb_ms = int(((t_first or t_end) - t_req) * 1000)
-                elapsed_read = max(0.02, t_end - t_req)
+                # Exclude DNS/TCP/TLS handshake when multiple chunks were read; measure pure transfer speed
+                if t_first > 0 and (t_end - t_first) >= 0.02 and len(buf) > 32768:
+                    elapsed_read = t_end - t_first
+                else:
+                    elapsed_read = max(0.02, t_end - t_req)
                 speed_kbps = round((len(buf) / 1024.0) / elapsed_read, 1)
                 return ct, bytes(buf), speed_kbps, ttfb_ms
         except Exception:
@@ -406,7 +410,7 @@ def probe_url(
             return ProbeResult(False, elapsed, "segment is html", is_hls=True)
         quality = parse_segment_quality(seg_bytes, aes_key, seg.aes_iv)
 
-        # Mid-segment seek check (50% position) to verify seeking won't 404 or stall
+        # Mid-segment seek check (50% position) to measure real seek latency
         seek_ms = 0
         if fres.mid_segment_url and fres.mid_segment_url != seg.url:
             t_seek = time.time()
@@ -417,9 +421,11 @@ def probe_url(
                 use_range=True,
                 timeout=min(timeout, 3.0),
             )
-            if not mid_res or not mid_res[2] or _looks_like_html(mid_res[1], mid_res[2]):
-                return ProbeResult(False, elapsed, "mid-segment seek failed (404/unreachable)", is_hls=True)
-            seek_ms = int((time.time() - t_seek) * 1000)
+            if mid_res and mid_res[2] and not _looks_like_html(mid_res[1], mid_res[2]):
+                seek_ms = int((time.time() - t_seek) * 1000)
+            else:
+                # Penalize score heavily without wiping out an otherwise playable source
+                seek_ms = 5000
 
         return ProbeResult(
             playable=True,
