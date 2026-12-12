@@ -331,7 +331,7 @@ def make_handler(ctx: AppContext):
                 settings = ctx.store.get_settings()
                 res = probe_url(
                     url,
-                    mode="light",
+                    mode="benchmark",
                     enable_ad_filter=bool(settings.get("enable_ad_filter", True)),
                     min_vod_duration_sec=int(settings.get("min_vod_duration_sec", 90)),
                     timeout=float(settings.get("probe_timeout_sec", 3.5)),
@@ -353,6 +353,9 @@ def make_handler(ctx: AppContext):
                         "ads_removed_sec": res.ads_removed_sec,
                         "ad_evidences": res.ad_evidences,
                         "total_duration_sec": res.total_duration_sec,
+                        "speed_kbps": res.speed_kbps,
+                        "seek_latency_ms": res.seek_latency_ms,
+                        "avg_seg_sec": res.avg_seg_sec,
                     }
                 )
                 return
@@ -467,11 +470,17 @@ def make_handler(ctx: AppContext):
             use_warm_seg = warm_seg and not self._is_external_request()
             preview = filter_playlist(raw_text, media_url, source_key=source_key, enable_filter=enable_ad)
             first_override = None
+            second_override = None
             if use_warm_seg and preview.first_segment and preview.first_segment.url:
                 seg_u = preview.first_segment.url
                 if WARM_CACHE.get_warmed(seg_u, evict_large=False) or WARM_CACHE.get_shared(seg_u):
                     seg_tok = WARM_CACHE.register_token(seg_u, source_key=source_key, ttl_sec=600.0)
                     first_override = f"{base}/proxy/seg/{seg_tok}/0.ts"
+            if use_warm_seg and preview.second_segment_url:
+                seg2_u = preview.second_segment_url
+                if WARM_CACHE.get_warmed(seg2_u, evict_large=False):
+                    seg2_tok = WARM_CACHE.register_token(seg2_u, source_key=source_key, ttl_sec=600.0)
+                    second_override = f"{base}/proxy/seg/{seg2_tok}/1.ts"
 
             def _key_rewriter(ku: str) -> str:
                 if WARM_CACHE.get_warmed(ku, evict_large=False):
@@ -485,6 +494,7 @@ def make_handler(ctx: AppContext):
                 source_key=source_key,
                 enable_filter=enable_ad,
                 first_seg_override_url=first_override,
+                second_seg_override_url=second_override,
                 key_url_rewriter=_key_rewriter if use_warm_seg else None,
             )
             if final_res.removed_segments > 0:

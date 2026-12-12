@@ -124,6 +124,7 @@ class VodAggregator:
         self._discovering = False
         self.discover_message = ""
         self._class_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+        self._detail_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._stop_event = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
 
@@ -173,6 +174,8 @@ class VodAggregator:
         auto_delete_failed = bool(settings.get("auto_delete_failed", True))
         enable_ad = bool(settings.get("enable_ad_filter", True))
         min_dur = int(settings.get("min_vod_duration_sec", 90))
+        min_speed_kbps = float(settings.get("min_speed_kbps", 1500) or 0)
+        max_seek_ms = int(settings.get("max_seek_ms", 800) or 0)
 
         block_adult = bool(settings.get("block_adult", True))
         if block_adult and is_adult_content(source.get("name", ""), "", source.get("api_url", "")):
@@ -225,14 +228,20 @@ class VodAggregator:
                     first_url,
                     source_key=source["key"],
                     headers=source.get("headers"),
-                    mode="light",
+                    mode="benchmark",
                     enable_ad_filter=enable_ad,
                     min_vod_duration_sec=min_dur,
                     timeout=timeout,
                 )
                 if res.playable:
+                    if min_speed_kbps > 0 and res.speed_kbps > 0 and res.speed_kbps < min_speed_kbps:
+                        last_err = f"带宽不足易卡顿 ({int(res.speed_kbps)}KB/s < {int(min_speed_kbps)}KB/s)"
+                        break
+                    if max_seek_ms > 0 and res.seek_latency_ms > max_seek_ms:
+                        last_err = f"拖条延迟过高 ({res.seek_latency_ms}ms > {max_seek_ms}ms)"
+                        break
                     if best_probe is None or res.quality.tier_rank > best_probe.quality.tier_rank or (
-                        res.quality.tier_rank == best_probe.quality.tier_rank and res.latency_ms < best_probe.latency_ms
+                        res.quality.tier_rank == best_probe.quality.tier_rank and res.speed_kbps > best_probe.speed_kbps
                     ):
                         best_probe = res
                         best_title = item.get("vod_name", "")
@@ -254,6 +263,9 @@ class VodAggregator:
                 sample_title=best_title,
                 ads_removed=best_probe.ads_removed,
                 strict_1080p=strict_1080p,
+                speed_kbps=best_probe.speed_kbps,
+                seek_latency_ms=best_probe.seek_latency_ms,
+                avg_seg_sec=best_probe.avg_seg_sec,
             )
         else:
             self.store.record_probe_result(
@@ -394,12 +406,13 @@ class VodAggregator:
     def build_tvbox_config(self, base_url: str) -> Dict[str, Any]:
         settings = self.store.get_settings()
         strict_1080p = bool(settings.get("strict_1080p", True))
+        top_limit = max(1, int(settings.get("top_fast_limit", 8) or 8))
         base = (settings.get("public_base_url") or base_url).rstrip("/")
 
         sites: List[Dict[str, Any]] = [
             {
                 "key": "fnos_fast_agg",
-                "name": "⚡极速1080P聚合去广(优选)",
+                "name": f"⚡极速1080P聚合优选(Top{top_limit})",
                 "type": 1,
                 "api": f"{base}/api/cms",
                 "searchable": 1,
@@ -408,20 +421,23 @@ class VodAggregator:
             }
         ]
 
+        added_single = 0
         for s in self.store.list_sources():
+            if added_single >= top_limit:
+                break
             if not s["enabled"] or s["is_circuit_open"]:
                 continue
-            # Only output sources that passed quality screening (or haven't been rejected as low_res/failed)
             if strict_1080p and s["status"] not in ("ready_1080p",):
                 continue
             if not strict_1080p and s["status"] not in ("ready_1080p", "ready_720p"):
                 continue
             tag = "1080P" if s["last_tier"] in ("1080P", "4K") else s["last_tier"]
-            ms = int(s["avg_latency_ms"] or 0)
+            spd = float(s.get("avg_speed_kbps") or 0)
+            spd_tag = f"{spd/1024:.1f}MB/s" if spd >= 1024 else (f"{int(spd)}KB/s" if spd > 0 else f"{int(s['avg_latency_ms'] or 0)}ms")
             sites.append(
                 {
                     "key": s["key"],
-                    "name": f"{s['name']} [{tag} {ms}ms]",
+                    "name": f"{s['name']} [{tag} {spd_tag}]",
                     "type": 1,
                     "api": f"{base}/api/cms/site/{s['key']}",
                     "searchable": 1,
@@ -429,6 +445,7 @@ class VodAggregator:
                     "filterable": 0,
                 }
             )
+            added_single += 1
 
         return {
             "sites": sites,
@@ -543,7 +560,8 @@ class VodAggregator:
         block_adult = bool(self.store.get_settings().get("block_adult", True))
         if block_adult and is_adult_content(wd):
             return {"code": 1, "msg": "blocked", "page": 1, "pagecount": 1, "limit": 0, "total": 0, "list": []}
-        sources = self._healthy_sources(only_site)[:10]
+        top_limit = max(1, int(self.store.get_settings().get("top_fast_limit", 8) or 8))
+        sources = self._healthy_sources(only_site)[:top_limit]
         if not sources:
             return {"code": 1, "msg": "no sources", "page": 1, "pagecount": 1, "limit": 0, "total": 0, "list": []}
 
@@ -623,6 +641,12 @@ class VodAggregator:
         timeout = min(float(settings.get("probe_timeout_sec", 3.5)), 2.8)
 
         req_id = ids.split(",")[0]
+        cache_key = f"{req_id}|{only_site}|{base}|{int(strict_1080p)}|{int(enable_proxy)}"
+        now_ts = time.time()
+        cached_detail = self._detail_cache.get(cache_key)
+        if cached_detail and cached_detail[0] > now_ts:
+            return cached_detail[1]
+
         decoded = self._decode_id(req_id)
         if not decoded:
             self.store.add_log("cms", "详情解析", "failed", f"无法解码 vod_id: {req_id[:40]}")
@@ -683,8 +707,8 @@ class VodAggregator:
                     rewritten = "#".join(f"{en}${self._rewrite_play_url(eu, s['key'], base, enable_proxy)}" for en, eu in eps)
                     raw_direct_fallback.append((f"{s['name']}-{flag}", rewritten))
 
-        verified_strict: List[Tuple[int, int, str, str]] = []
-        verified_playable_unknown: List[Tuple[int, int, str, str]] = []
+        verified_strict: List[Tuple[int, float, int, str, str]] = []
+        verified_playable_unknown: List[Tuple[int, float, int, str, str]] = []
 
         def _probe_line(task):
             s, flag, eps = task
@@ -699,29 +723,43 @@ class VodAggregator:
             )
             return s, flag, eps, pr
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            for f in as_completed([pool.submit(_probe_line, t) for t in probe_tasks[:8]]):
-                try:
-                    s, flag, eps, pr = f.result()
-                    if not pr.playable:
-                        continue
-                    if pr.ads_removed > 0:
-                        self.store.add_ads_removed(s["key"], pr.ads_removed)
-                    rewritten_eps = [
-                        f"{ep_name}${self._rewrite_play_url(ep_url, s['key'], base, enable_proxy)}"
-                        for ep_name, ep_url in eps
-                    ]
-                    if _quality_passes(pr.quality.tier, strict_1080p):
-                        label = f"{s['name']}-{pr.quality.tier}({pr.latency_ms}ms)"
-                        verified_strict.append((-pr.quality.tier_rank, pr.latency_ms, label, "#".join(rewritten_eps)))
-                    elif pr.quality.tier == "UNKNOWN":
-                        label = f"{s['name']}-极速({pr.latency_ms}ms)"
-                        verified_playable_unknown.append((0, pr.latency_ms, label, "#".join(rewritten_eps)))
-                except Exception:
-                    pass
+        # Early-return racing: return as soon as we have 2 fast 1080P lines (or 1 fast 1080P after 1.3s)
+        t_race_start = time.time()
+        pool = ThreadPoolExecutor(max_workers=6)
+        try:
+            futs = [pool.submit(_probe_line, t) for t in probe_tasks[:8]]
+            try:
+                for f in as_completed(futs, timeout=2.5):
+                    try:
+                        s, flag, eps, pr = f.result()
+                        if not pr.playable:
+                            continue
+                        if pr.ads_removed > 0:
+                            self.store.add_ads_removed(s["key"], pr.ads_removed)
+                        rewritten_eps = [
+                            f"{ep_name}${self._rewrite_play_url(ep_url, s['key'], base, enable_proxy)}"
+                            for ep_name, ep_url in eps
+                        ]
+                        src_spd = float(s.get("avg_speed_kbps") or 0)
+                        spd_txt = f" {src_spd/1024:.1f}M/s" if src_spd >= 1024 else ""
+                        if _quality_passes(pr.quality.tier, strict_1080p):
+                            label = f"{s['name']}-{pr.quality.tier}({pr.latency_ms}ms{spd_txt})"
+                            verified_strict.append((-pr.quality.tier_rank, -src_spd, pr.latency_ms, label, "#".join(rewritten_eps)))
+                        elif pr.quality.tier == "UNKNOWN":
+                            label = f"{s['name']}-极速({pr.latency_ms}ms{spd_txt})"
+                            verified_playable_unknown.append((0, -src_spd, pr.latency_ms, label, "#".join(rewritten_eps)))
+                        # Early exit once we already have 2 verified 1080P lines or 1 after 1.3s
+                        if len(verified_strict) >= 2 or (len(verified_strict) >= 1 and (time.time() - t_race_start) >= 1.3):
+                            break
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
-        verified_strict.sort(key=lambda x: (x[0], x[1]))
-        verified_playable_unknown.sort(key=lambda x: x[1])
+        verified_strict.sort(key=lambda x: (x[0], x[1], x[2]))
+        verified_playable_unknown.sort(key=lambda x: (x[1], x[2]))
 
         base_item = dict(candidates[0][1])
         # CRITICAL: match requested vod_id so TVBox binds detail correctly!
@@ -730,14 +768,18 @@ class VodAggregator:
 
         chosen = verified_strict if verified_strict else verified_playable_unknown
         if chosen:
-            base_item["vod_play_from"] = "$$$".join(x[2] for x in chosen)
-            base_item["vod_play_url"] = "$$$".join(x[3] for x in chosen)
+            base_item["vod_play_from"] = "$$$".join(x[3] for x in chosen)
+            base_item["vod_play_url"] = "$$$".join(x[4] for x in chosen)
             base_item["vod_remarks"] = f"已优选 {len(chosen)} 条极速线路"
-            self.store.add_log("cms", "详情选源", "ready_1080p", f"「{title}」返回 {len(chosen)} 条可播线路 (1080P={len(verified_strict)})")
+            self.store.add_log("cms", "详情选源", "ready_1080p", f"「{title}」早退竞速命中 {len(chosen)} 条线路 (1080P={len(verified_strict)})")
         elif raw_direct_fallback:
             base_item["vod_play_from"] = "$$$".join(x[0] for x in raw_direct_fallback[:3])
             base_item["vod_play_url"] = "$$$".join(x[1] for x in raw_direct_fallback[:3])
             base_item["vod_remarks"] = "实时探流超时，已回退直连去广线路"
             self.store.add_log("cms", "详情选源", "low_res", f"「{title}」探流未命中1080P，回退 {min(3, len(raw_direct_fallback))} 条直链")
 
-        return {"code": 1, "msg": "ok", "list": [base_item]}
+        resp_obj = {"code": 1, "msg": "ok", "list": [base_item]}
+        if len(self._detail_cache) > 128:
+            self._detail_cache.clear()
+        self._detail_cache[cache_key] = (time.time() + 300.0, resp_obj)
+        return resp_obj

@@ -26,6 +26,7 @@ from warm_cache import SharedSegmentStream, WARM_CACHE
 DEFAULT_UA = "Mozilla/5.0 (Linux; Android 11; TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 MAX_MANIFEST_BYTES = 512 * 1024
 LIGHT_RANGE_BYTES = 64 * 1024
+BENCHMARK_BYTES = 768 * 1024  # 768KB sustained throughput measurement
 SPS_MAX_BYTES = 192 * 1024
 SPS_STEP_BYTES = 16 * 1024
 
@@ -54,6 +55,9 @@ class ProbeResult:
     total_duration_sec: float = 0.0
     is_hls: bool = False
     is_encrypted: bool = False
+    speed_kbps: float = 0.0
+    seek_latency_ms: int = 0
+    avg_seg_sec: float = 0.0
 
 
 def is_blocked_url(url: str) -> bool:
@@ -134,6 +138,53 @@ def _drain_stream(url: str, content_type: str, resp, stream: SharedSegmentStream
             resp.close()
         except Exception:
             pass
+
+
+def _prewarm_second_segment(seg_url: str, headers: Optional[Dict[str, str]], timeout: float) -> None:
+    if not seg_url or WARM_CACHE.get_warmed(seg_url, evict_large=False):
+        return
+    fetched = http_fetch_bytes(seg_url, headers=headers, max_bytes=6 * 1024 * 1024, use_range=False, timeout=max(timeout, 5.0))
+    if fetched and fetched[2] and not _looks_like_html(fetched[1], fetched[2]):
+        WARM_CACHE.put_warmed(seg_url, fetched[1] or "video/mp2t", fetched[2], keep_on_read=False)
+
+
+def _benchmark_segment(
+    seg_url: str,
+    headers: Optional[Dict[str, str]],
+    max_bytes: int = BENCHMARK_BYTES,
+    timeout: float = 3.5,
+) -> Optional[Tuple[str, bytes, float, int]]:
+    """Download up to max_bytes (strictly capped to ~2.2s body read) and measure sustained KB/s + TTFB ms."""
+    hdrs = {"User-Agent": DEFAULT_UA, "Accept": "*/*", "Range": f"bytes=0-{max_bytes - 1}"}
+    if headers:
+        hdrs.update(headers)
+    req = Request(seg_url, headers=hdrs, method="GET")
+    t_req = time.time()
+    try:
+        with urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+            code = getattr(resp, "status", 200)
+            if code < 200 or code >= 300:
+                return None
+            ct = resp.headers.get("Content-Type", "")
+            buf = bytearray()
+            t_first = 0.0
+            deadline = time.time() + 2.2
+            while len(buf) < max_bytes and time.time() < deadline:
+                chunk = resp.read(min(32768, max_bytes - len(buf)))
+                if not chunk:
+                    break
+                if t_first == 0.0:
+                    t_first = time.time()
+                buf.extend(chunk)
+            if not buf:
+                return None
+            t_end = time.time()
+            ttfb_ms = int(((t_first or t_end) - t_req) * 1000)
+            elapsed_read = max(0.02, t_end - t_req)
+            speed_kbps = round((len(buf) / 1024.0) / elapsed_read, 1)
+            return ct, bytes(buf), speed_kbps, ttfb_ms
+    except Exception:
+        return None
 
 
 def _probe_and_warm_segment(
@@ -313,7 +364,9 @@ def probe_url(
                 WARM_CACHE.put_warmed(seg.aes_key_url, "application/octet-stream", aes_key, keep_on_read=True)
 
     if mode == "warm":
-        return _probe_and_warm_segment(
+        if fres.second_segment_url:
+            _DRAIN_POOL.submit(_prewarm_second_segment, fres.second_segment_url, headers, timeout)
+        res = _probe_and_warm_segment(
             seg_url=seg.url,
             aes_key=aes_key,
             aes_iv=seg.aes_iv,
@@ -325,6 +378,50 @@ def probe_url(
             total_dur=fres.total_duration,
             timeout=timeout,
             start_ts=start_ts,
+        )
+        res.avg_seg_sec = fres.avg_seg_sec
+        return res
+
+    if mode == "benchmark":
+        bm = _benchmark_segment(seg.url, headers=headers, max_bytes=BENCHMARK_BYTES, timeout=timeout)
+        elapsed = int((time.time() - start_ts) * 1000)
+        if not bm:
+            return ProbeResult(False, elapsed, "segment unreachable", is_hls=True)
+        seg_ct, seg_bytes, speed_kbps, _ttfb = bm
+        if _looks_like_html(seg_ct, seg_bytes):
+            return ProbeResult(False, elapsed, "segment is html", is_hls=True)
+        quality = parse_segment_quality(seg_bytes, aes_key, seg.aes_iv)
+
+        # Mid-segment seek check (50% position) to verify seeking won't 404 or stall
+        seek_ms = 0
+        if fres.mid_segment_url and fres.mid_segment_url != seg.url:
+            t_seek = time.time()
+            mid_res = http_fetch_bytes(
+                fres.mid_segment_url,
+                headers=headers,
+                max_bytes=32768,
+                use_range=True,
+                timeout=min(timeout, 3.0),
+            )
+            if not mid_res or not mid_res[2] or _looks_like_html(mid_res[1], mid_res[2]):
+                return ProbeResult(False, elapsed, "mid-segment seek failed (404/unreachable)", is_hls=True)
+            seek_ms = int((time.time() - t_seek) * 1000)
+
+        return ProbeResult(
+            playable=True,
+            latency_ms=elapsed,
+            reason="ok",
+            quality=quality,
+            resolved_play_url=media_url,
+            ads_removed=fres.removed_segments,
+            ads_removed_sec=fres.removed_seconds,
+            ad_evidences=fres.evidences,
+            total_duration_sec=fres.total_duration,
+            is_hls=True,
+            is_encrypted=aes_key is not None,
+            speed_kbps=speed_kbps,
+            seek_latency_ms=seek_ms,
+            avg_seg_sec=fres.avg_seg_sec,
         )
 
     # LIGHT mode: 64KB Range probe
@@ -349,4 +446,5 @@ def probe_url(
         total_duration_sec=fres.total_duration,
         is_hls=True,
         is_encrypted=aes_key is not None,
+        avg_seg_sec=fres.avg_seg_sec,
     )

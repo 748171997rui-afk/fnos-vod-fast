@@ -29,10 +29,13 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "enable_ad_filter": True,      # HLS strong-evidence ad removal
     "enable_m3u8_proxy": True,     # Proxy M3U8 text through NAS for ad removal + warm first segment
     "enable_warm_first_seg": True, # Pre-warm first .ts segment into NAS RAM for instant playback
-    "target_1080p_count": 30,      # Stop probing once this many ready_1080p sources exist
+    "target_1080p_count": 15,      # Stop probing once this many ultra-fast 1080P sources exist
+    "top_fast_limit": 8,           # Only expose & use the fastest Top N sources
     "github_max_sources": 100,     # Stop GitHub discovery once this many sources collected
     "daily_scan_hour": 2,          # Daily full scan hour (02:00 local time)
     "probe_timeout_sec": 3.5,      # HTTP probe timeout
+    "min_speed_kbps": 1500,        # Minimum sustained bandwidth (KB/s, default 1.5MB/s)
+    "max_seek_ms": 800,            # Maximum mid-segment seek latency (ms)
     "min_vod_duration_sec": 90,    # Block fake short VOD clips (<90s)
     "public_base_url": "",         # Optional override e.g. https://tv.rui.kdns.fr
     "access_token": "",            # Optional token to protect Web UI & APIs on public internet
@@ -67,17 +70,39 @@ def calc_quality_score(
     sd_cnt: int,
     cool_until: float,
     now: float,
+    avg_speed_kbps: float = 0.0,
+    seek_ms: float = 0.0,
+    avg_seg_sec: float = 0.0,
 ) -> float:
-    """Summer-Tv Bayesian smoothed success rate * speed factor + 1080P/SD quality adjustment."""
+    """4D score: Bayesian success * TTFB speed + sustained bandwidth (no stutter) + seek responsiveness + 1080P quality."""
     rate = (success + 1.0) / (success + fail + 2.0)
     ms = avg_ms if avg_ms > 0 else UNKNOWN_MS
     base = rate / (1.0 + ms / SPEED_SCALE_MS)
+
+    # Bandwidth factor: smooth bonus up to +0.22 for >=3MB/s, penalty if <500KB/s
+    bw_adj = 0.0
+    if avg_speed_kbps > 0:
+        if avg_speed_kbps < 500:
+            bw_adj = -0.12
+        else:
+            bw_adj = min(0.22, (math.log2(avg_speed_kbps / 400.0)) * 0.07)
+
+    # Seek factor: fast mid-segment seek (<=500ms) + short segment duration (<=6s)
+    seek_adj = 0.0
+    if seek_ms > 0:
+        seek_adj += max(-0.08, min(0.08, (800.0 - seek_ms) / 8000.0))
+    if avg_seg_sec > 0:
+        if avg_seg_sec <= 6.5:
+            seek_adj += 0.04
+        elif avg_seg_sec >= 12.0:
+            seek_adj -= 0.04
+
     total_q = fhd_cnt + hd_cnt + sd_cnt
     q_adj = 0.0
     if total_q > 0:
-        # Reward 1080P/4K strongly, mild neutral for 720P, penalize SD
         q_adj = ((fhd_cnt * 1.2 + hd_cnt * 0.2 - sd_cnt * 1.2) / (total_q + 4.0)) * 0.08
-    score = max(0.01, base + q_adj)
+
+    score = max(0.01, base + bw_adj + seek_adj + q_adj)
     if cool_until > now:
         score *= 0.25
     return round(score, 4)
@@ -127,6 +152,9 @@ class Store:
                     last_error TEXT NOT NULL DEFAULT '',
                     sample_title TEXT NOT NULL DEFAULT '',
                     ads_removed_total INTEGER NOT NULL DEFAULT 0,
+                    avg_speed_kbps REAL NOT NULL DEFAULT 0.0,
+                    seek_latency_ms REAL NOT NULL DEFAULT 0.0,
+                    avg_seg_sec REAL NOT NULL DEFAULT 0.0,
                     created_at REAL NOT NULL DEFAULT 0.0
                 );
 
@@ -148,6 +176,15 @@ class Store:
                 );
                 """
             )
+            # Seamless schema migration for existing v1.0-v1.3 databases
+            existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sources)").fetchall()}
+            for col_name, col_def in (
+                ("avg_speed_kbps", "REAL NOT NULL DEFAULT 0.0"),
+                ("seek_latency_ms", "REAL NOT NULL DEFAULT 0.0"),
+                ("avg_seg_sec", "REAL NOT NULL DEFAULT 0.0"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE sources ADD COLUMN {col_name} {col_def}")
             for k, v in DEFAULT_SETTINGS.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO settings (k, v) VALUES (?, ?)",
@@ -195,6 +232,9 @@ class Store:
                 d["sd_count"],
                 d["cool_until"],
                 now,
+                avg_speed_kbps=d.get("avg_speed_kbps") or 0.0,
+                seek_ms=d.get("seek_latency_ms") or 0.0,
+                avg_seg_sec=d.get("avg_seg_sec") or 0.0,
             )
             d["is_circuit_open"] = d["cool_until"] > now
             d["cool_remaining_sec"] = max(0, int(d["cool_until"] - now))
@@ -301,6 +341,9 @@ class Store:
         error: str = "",
         strict_1080p: bool = True,
         auto_delete_failed: bool = False,
+        speed_kbps: float = 0.0,
+        seek_latency_ms: int = 0,
+        avg_seg_sec: float = 0.0,
     ) -> None:
         now = time.time()
         with self._lock, self._conn() as conn:
@@ -311,6 +354,9 @@ class Store:
             s_val = row["success_decayed"] * k
             f_val = row["fail_decayed"] * k
             avg_ms = row["avg_latency_ms"]
+            avg_spd = row["avg_speed_kbps"] if "avg_speed_kbps" in row.keys() else 0.0
+            avg_seek = row["seek_latency_ms"] if "seek_latency_ms" in row.keys() else 0.0
+            seg_sec = row["avg_seg_sec"] if "avg_seg_sec" in row.keys() else 0.0
             fhd = row["fhd_count"]
             hd = row["hd_count"]
             sd = row["sd_count"]
@@ -324,6 +370,12 @@ class Store:
                 cool_until = 0.0
                 if latency_ms > 0:
                     avg_ms = latency_ms if avg_ms <= 0 else (avg_ms * 0.7 + latency_ms * 0.3)
+                if speed_kbps > 0:
+                    avg_spd = speed_kbps if avg_spd <= 0 else (avg_spd * 0.6 + speed_kbps * 0.4)
+                if seek_latency_ms > 0:
+                    avg_seek = seek_latency_ms if avg_seek <= 0 else (avg_seek * 0.6 + seek_latency_ms * 0.4)
+                if avg_seg_sec > 0:
+                    seg_sec = avg_seg_sec
                 if tier in ("1080P", "4K"):
                     fhd += 1
                     status = "ready_1080p"
@@ -366,7 +418,8 @@ class Store:
                 SET status=?, success_decayed=?, fail_decayed=?, avg_latency_ms=?,
                     fhd_count=?, hd_count=?, sd_count=?, consecutive_fails=?, cool_until=?,
                     last_stat_at=?, last_checked_at=?, last_resolution=?, last_tier=?,
-                    last_error=?, sample_title=?, ads_removed_total=?
+                    last_error=?, sample_title=?, ads_removed_total=?,
+                    avg_speed_kbps=?, seek_latency_ms=?, avg_seg_sec=?
                 WHERE key=?
                 """,
                 (
@@ -386,9 +439,15 @@ class Store:
                     "" if ok else error[:240],
                     sample_title or row["sample_title"],
                     ads_total,
+                    avg_spd,
+                    avg_seek,
+                    seg_sec,
                     source_key,
                 ),
             )
+            spd_msg = f"速度 {speed_kbps/1024:.2f}MB/s" if speed_kbps >= 1024 else (f"速度 {int(speed_kbps)}KB/s" if speed_kbps > 0 else "")
+            seek_msg = f"拖条 {seek_latency_ms}ms" if seek_latency_ms > 0 else ""
+            ok_msg = " · ".join(x for x in ("OK", spd_msg, seek_msg) if x)
             conn.execute(
                 """
                 INSERT INTO check_logs (ts, source_key, source_name, status, latency_ms, resolution, ads_removed, message)
@@ -402,7 +461,7 @@ class Store:
                     int(latency_ms),
                     resolution,
                     int(ads_removed),
-                    "OK" if ok else error[:240],
+                    ok_msg if ok else error[:240],
                 ),
             )
             # Keep last 200 logs

@@ -188,7 +188,16 @@
           <input type="checkbox" id="optWarm" onchange="saveSettings()" />
         </label>
       </div>
-      <div class="row-form" style="margin-top:12px;margin-bottom:0">
+      <div class="row-form" style="margin-top:12px;margin-bottom:8px;align-items:center">
+        <span style="font-size:12px;color:var(--muted)">只留最快 Top</span>
+        <input type="number" id="inTopLimit" min="1" max="30" style="width:72px" />
+        <span style="font-size:12px;color:var(--muted)">个源 · 最低带宽(KB/s)</span>
+        <input type="number" id="inMinSpeed" min="0" step="100" style="width:96px" />
+        <span style="font-size:12px;color:var(--muted)">· 最大拖条延迟(ms)</span>
+        <input type="number" id="inMaxSeek" min="0" step="100" style="width:96px" />
+        <button class="primary" onclick="saveSettings()">保存严选门槛</button>
+      </div>
+      <div class="row-form" style="margin-bottom:0">
         <input type="text" id="inPublicBase" placeholder="可选：外网固定域名（留空则自动适配内网IP与CF Tunnel域名）" style="flex:1;min-width:240px" />
         <input type="text" id="inAccessToken" placeholder="可选：外网访问密钥 Token（留空不鉴权）" style="width:240px" />
         <button class="secondary" onclick="saveSettings()">保存外网配置</button>
@@ -220,8 +229,8 @@
             <tr>
               <th>站点</th>
               <th>状态</th>
-              <th>实测 SPS 真实画质</th>
-              <th>均耗时</th>
+              <th>实测 SPS 画质</th>
+              <th>首包 / 持续带宽 / 拖条</th>
               <th>综合分</th>
               <th>已去广告</th>
               <th>操作</th>
@@ -358,6 +367,12 @@
       if (document.activeElement !== pubEl) pubEl.value = d.settings.public_base_url || '';
       const tokEl = document.getElementById('inAccessToken');
       if (document.activeElement !== tokEl) tokEl.value = d.settings.access_token || '';
+      const topEl = document.getElementById('inTopLimit');
+      if (document.activeElement !== topEl) topEl.value = d.settings.top_fast_limit ?? 8;
+      const spdEl = document.getElementById('inMinSpeed');
+      if (document.activeElement !== spdEl) spdEl.value = d.settings.min_speed_kbps ?? 1500;
+      const seekEl = document.getElementById('inMaxSeek');
+      if (document.activeElement !== seekEl) seekEl.value = d.settings.max_seek_ms ?? 800;
 
       const scanEl = document.getElementById('scanBadge');
       if (d.scanning) {
@@ -376,15 +391,23 @@
         tb.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px">暂无源，点击右上角「一键导入精选内置源」或在上方添加自己的 CMS 源</td></tr>';
         return;
       }
-      tb.innerHTML = d.sources.map(s => `
+      tb.innerHTML = d.sources.map(s => {
+        const spd = s.avg_speed_kbps || 0;
+        const spdStr = spd >= 1024 ? (spd / 1024).toFixed(2) + ' MB/s' : (spd > 0 ? Math.round(spd) + ' KB/s' : '-');
+        const seekStr = s.seek_latency_ms ? Math.round(s.seek_latency_ms) + 'ms' : '-';
+        const segStr = s.avg_seg_sec ? ` · ${s.avg_seg_sec}s/片` : '';
+        return `
         <tr>
           <td>
             <b>${s.name}</b> <span class="mono" style="color:var(--muted)">(${s.key})</span>
-            <div class="mono" style="color:var(--muted);max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${s.api_url}</div>
+            <div class="mono" style="color:var(--muted);max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${s.api_url}</div>
           </td>
           <td>${statusBadge(s)}</td>
           <td class="mono">${s.last_resolution || '-'}</td>
-          <td class="mono">${s.avg_latency_ms ? Math.round(s.avg_latency_ms) + ' ms' : '-'}</td>
+          <td class="mono">
+            ${s.avg_latency_ms ? Math.round(s.avg_latency_ms) + 'ms' : '-'} · <b style="color:var(--green)">${spdStr}</b>
+            <div style="color:var(--muted);font-size:11px">拖条 ${seekStr}${segStr}</div>
+          </td>
           <td class="mono">${(s.score * 100).toFixed(1)}</td>
           <td class="mono">${s.ads_removed_total || 0} 片</td>
           <td>
@@ -392,8 +415,8 @@
             ${s.is_circuit_open ? `<button class="secondary" onclick="resetCircuit('${s.key}')">解封</button>` : ''}
             <button class="danger" onclick="delSource('${s.key}')">删</button>
           </td>
-        </tr>
-      `).join('');
+        </tr>`;
+      }).join('');
 
       const lb = document.getElementById('logBody');
       if (d.logs && d.logs.length) {
@@ -428,6 +451,9 @@
           enable_warm_first_seg: document.getElementById('optWarm').checked,
           public_base_url: document.getElementById('inPublicBase').value.trim(),
           access_token: document.getElementById('inAccessToken').value.trim(),
+          top_fast_limit: Math.max(1, parseInt(document.getElementById('inTopLimit').value || '8', 10)),
+          min_speed_kbps: Math.max(0, parseInt(document.getElementById('inMinSpeed').value || '1500', 10)),
+          max_seek_ms: Math.max(0, parseInt(document.getElementById('inMaxSeek').value || '800', 10)),
         })
       });
       const newTok = document.getElementById('inAccessToken').value.trim();
@@ -516,13 +542,16 @@
       box.style.display = 'block';
       box.innerHTML = '正在拉取首片并解码 SPS 真实画质...';
       const r = await api('/api/probe', { method: 'POST', body: JSON.stringify({ url }) });
+      const spdLab = r.speed_kbps >= 1024 ? (r.speed_kbps / 1024).toFixed(2) + ' MB/s' : (r.speed_kbps > 0 ? Math.round(r.speed_kbps) + ' KB/s' : '-');
       box.innerHTML = `
         <div><b>可播状态：</b>${r.playable ? '<span class="badge b-1080">可播</span>' : '<span class="badge b-fail">失败：' + r.reason + '</span>'}
-        &nbsp; <b>首包耗时：</b><span class="mono">${r.latency_ms} ms</span>
+        &nbsp; <b>首包：</b><span class="mono">${r.latency_ms} ms</span>
+        &nbsp; <b>实测带宽：</b><span class="mono" style="color:var(--green)">${spdLab}</span>
+        &nbsp; <b>中段拖条：</b><span class="mono">${r.seek_latency_ms ? r.seek_latency_ms + ' ms' : '-'}</span>
         &nbsp; <b>真实画质(SPS)：</b><span class="badge ${r.is_1080p ? 'b-1080' : 'b-low'}">${r.label}</span></div>
         <div style="margin-top:6px;color:var(--muted)">
           类型：${r.is_hls ? 'HLS(m3u8)' : '直链'} ${r.is_encrypted ? '· AES-128加密(已解头)' : ''}
-          · 总时长：${r.total_duration_sec || 0}s
+          · 总时长：${r.total_duration_sec || 0}s ${r.avg_seg_sec ? '（均 ' + r.avg_seg_sec + 's/片）' : ''}
           · 切除广告：<b>${r.ads_removed}</b> 片（${r.ads_removed_sec}s） ${r.ad_evidences && r.ad_evidences.length ? '[' + r.ad_evidences.join(', ') + ']' : ''}
         </div>
       `;
