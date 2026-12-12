@@ -134,6 +134,7 @@ class FilterResult:
     evidences: List[str] = field(default_factory=list)
     first_segment: Optional[FirstSegmentInfo] = None
     second_segment_url: str = ""
+    third_segment_url: str = ""
     mid_segment_url: str = ""
     avg_seg_sec: float = 0.0
 
@@ -232,6 +233,7 @@ def filter_playlist(
     enable_filter: bool = True,
     first_seg_override_url: Optional[str] = None,
     second_seg_override_url: Optional[str] = None,
+    third_seg_override_url: Optional[str] = None,
     key_url_rewriter=None,
 ) -> FilterResult:
     """Parse, optionally filter ads, and rewrite HLS media playlist."""
@@ -431,6 +433,8 @@ def filter_playlist(
             out.append(first_seg_override_url)
         elif i == 1 and second_seg_override_url:
             out.append(second_seg_override_url)
+        elif i == 2 and third_seg_override_url:
+            out.append(third_seg_override_url)
         else:
             out.append(s.url)
         prev_kept_index = s.index
@@ -439,6 +443,7 @@ def filter_playlist(
         out.append("#EXT-X-ENDLIST")
 
     second_url = kept[1].url if len(kept) >= 2 else ""
+    third_url = kept[2].url if len(kept) >= 3 else ""
     mid_url = kept[len(kept) // 2].url if len(kept) >= 4 else ""
     avg_seg = round(sum(s.duration for s in kept) / len(kept), 2) if kept else 0.0
 
@@ -452,6 +457,7 @@ def filter_playlist(
         evidences=evidences_hit,
         first_segment=first_info,
         second_segment_url=second_url,
+        third_segment_url=third_url,
         mid_segment_url=mid_url,
         avg_seg_sec=avg_seg,
     )

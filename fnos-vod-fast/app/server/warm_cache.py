@@ -16,10 +16,10 @@ import time
 from typing import Dict, Iterator, List, Optional, Tuple
 
 
-DEFAULT_MAX_BYTES = 32 * 1024 * 1024  # 32 MB on NAS
-DEFAULT_TTL_SEC = 180.0
-IDLE_STREAM_LIMIT = 6 * 1024 * 1024
-ACTIVE_STREAM_LIMIT = 32 * 1024 * 1024
+DEFAULT_MAX_BYTES = 64 * 1024 * 1024  # 64 MB on NAS RAM
+DEFAULT_TTL_SEC = 900.0               # 15 minutes TTL on NAS
+IDLE_STREAM_LIMIT = 8 * 1024 * 1024
+ACTIVE_STREAM_LIMIT = 48 * 1024 * 1024
 
 
 class SharedSegmentStream:

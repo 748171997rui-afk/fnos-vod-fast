@@ -127,18 +127,127 @@ class VodAggregator:
         self._class_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
         self._detail_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._search_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._douban_candidates_cache: Dict[str, Tuple[float, List[Tuple[Dict[str, Any], Dict[str, Any]]]]] = {}
         self._stop_event = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
+        self._prewarm_thread: Optional[threading.Thread] = None
 
     @property
     def is_scanning(self) -> bool:
         return self._scanning or self._discovering
 
     def start_scheduler(self) -> None:
-        if self._scheduler_thread and self._scheduler_thread.is_alive():
+        if not (self._scheduler_thread and self._scheduler_thread.is_alive()):
+            self._scheduler_thread = threading.Thread(target=self._scheduler_loop, daemon=True, name="vod-scanner")
+            self._scheduler_thread.start()
+        if not (self._prewarm_thread and self._prewarm_thread.is_alive()):
+            self._prewarm_thread = threading.Thread(target=self._prewarm_loop, daemon=True, name="vod-prewarmer")
+            self._prewarm_thread.start()
+
+    def _prewarm_loop(self) -> None:
+        """NAS background pre-warmer: pre-fetch Douban 5 tabs + resolve Top 8 hot titles + warm Top 3 streams."""
+        if self._stop_event.wait(3.0):
             return
-        self._scheduler_thread = threading.Thread(target=self._scheduler_loop, daemon=True, name="vod-scanner")
-        self._scheduler_thread.start()
+        while not self._stop_event.is_set():
+            try:
+                settings = self.store.get_settings()
+                if settings.get("enable_douban_home", True):
+                    self._run_douban_prewarm()
+            except Exception:
+                pass
+            if self._stop_event.wait(3 * 3600.0):
+                return
+
+    def _run_douban_prewarm(self) -> None:
+        t0 = time.time()
+        home_items = fetch_douban_page("", pg=1, page_size=20, timeout=5.0)
+        for cat in douban_classes():
+            if self._stop_event.is_set():
+                return
+            fetch_douban_page(cat["type_id"], pg=1, page_size=20, timeout=4.5)
+
+        if not home_items:
+            return
+
+        settings = self.store.get_settings()
+        top_limit = max(1, int(settings.get("top_fast_limit", 8) or 8))
+        sources = self._healthy_sources("")[: min(6, top_limit)]
+        if not sources:
+            return
+
+        resolved_cnt = 0
+        warmed_cnt = 0
+        for idx, it in enumerate(home_items[:8]):
+            if self._stop_event.is_set():
+                return
+            title = it["title"]
+            norm_t = re.sub(r"\W+", "", title.lower())
+            cands = self._search_candidates_by_title(title, norm_t, sources, timeout=2.5)
+            if cands:
+                self._douban_candidates_cache[norm_t] = (time.time() + 3 * 3600.0, cands)
+                resolved_cnt += 1
+                # Pre-warm M3U8 + Seg0 + Seg1 + Seg2 for Top 3 hottest home titles into NAS RAM!
+                if idx < 3 and settings.get("enable_warm_first_seg", True):
+                    # Pick fastest source candidate
+                    cands_sorted = sorted(cands, key=lambda x: (-float(x[0].get("avg_speed_kbps") or 0), -float(x[0].get("score") or 0)))
+                    s_best, item_best = cands_sorted[0]
+                    lines = parse_cms_play_lines(item_best.get("vod_play_from", ""), item_best.get("vod_play_url", ""))
+                    for _fl, eps in lines[:1]:
+                        if is_direct_stream_url(eps[0][1]):
+                            pr = probe_url(
+                                eps[0][1],
+                                source_key=s_best["key"],
+                                headers=s_best.get("headers"),
+                                mode="warm",
+                                enable_ad_filter=bool(settings.get("enable_ad_filter", True)),
+                                min_vod_duration_sec=int(settings.get("min_vod_duration_sec", 90)),
+                                timeout=4.5,
+                            )
+                            if pr.playable:
+                                warmed_cnt += 1
+                            break
+
+        self.store.add_log(
+            "prewarm",
+            "NAS预热引擎",
+            "ready_1080p",
+            f"首页预热完成（耗时 {time.time()-t0:.1f}s）：豆瓣5频道已缓存，预解析热片 {resolved_cnt}/8 部，首3片热缓存 {warmed_cnt} 部",
+        )
+
+    def _search_candidates_by_title(
+        self, title: str, norm_title: str, sources: List[Dict[str, Any]], timeout: float = 2.4
+    ) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
+        candidates: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        pool = ThreadPoolExecutor(max_workers=min(6, max(1, len(sources))))
+        try:
+            futs = []
+            for os_src in sources:
+                def _fetch_same(s=os_src):
+                    sd = _cms_request(s["api_url"], {"ac": "detail", "wd": title}, headers=s.get("headers"), timeout=timeout)
+                    if not sd or not isinstance(sd.get("list"), list):
+                        return s, None
+                    best = None
+                    for it in sd["list"][:6]:
+                        cand_t = (it.get("vod_name") or "").strip()
+                        if cand_t.lower() == title.strip().lower() or re.sub(r"\W+", "", cand_t.lower()) == norm_title:
+                            return s, it
+                        if best is None and norm_title and norm_title in re.sub(r"\W+", "", cand_t.lower()):
+                            best = it
+                    return s, best
+                futs.append(pool.submit(_fetch_same))
+            try:
+                for f in as_completed(futs, timeout=timeout + 0.3):
+                    try:
+                        s_obj, item = f.result()
+                        if item:
+                            candidates.append((s_obj, item))
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return candidates
 
     def stop_scheduler(self) -> None:
         self._stop_event.set()
@@ -764,49 +873,56 @@ class VodAggregator:
             if s_direct:
                 src_map[src_key] = s_direct
 
-        # Fetch primary source AND other fastest healthy sources in ONE parallel batch!
-        # When clicked from Douban home wall (src_key == "douban"), race top 6 fastest sources by title!
+        # Fast-path: Douban home items already pre-resolved in NAS RAM -> 0ms candidate lookup!
         candidates: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-        fetch_futs = []
         norm_title = re.sub(r"\W+", "", title.lower())
-        pool = ThreadPoolExecutor(max_workers=6)
-        try:
-            if src_key != "douban" and src_key in src_map:
-                s0 = src_map[src_key]
-                fetch_futs.append(
-                    pool.submit(
-                        lambda: (s0, (_cms_request(s0["api_url"], {"ac": "detail", "ids": vod_id}, headers=s0.get("headers"), timeout=2.5) or {}).get("list"))
-                    )
-                )
-            if not only_site and title:
-                other_srcs = [s for s in sources if s["key"] != src_key][: (6 if src_key == "douban" else 3)]
-                for os_src in other_srcs:
-                    def _fetch_same(s=os_src):
-                        sd = _cms_request(s["api_url"], {"ac": "detail", "wd": title}, headers=s.get("headers"), timeout=2.2)
-                        if not sd or not isinstance(sd.get("list"), list):
-                            return s, None
-                        best = None
-                        for it in sd["list"][:6]:
-                            cand_t = (it.get("vod_name") or "").strip()
-                            if cand_t.lower() == title.strip().lower() or re.sub(r"\W+", "", cand_t.lower()) == norm_title:
-                                return s, [it]
-                            if best is None and norm_title and norm_title in re.sub(r"\W+", "", cand_t.lower()):
-                                best = it
-                        return s, ([best] if best else None)
-                    fetch_futs.append(pool.submit(_fetch_same))
+        if src_key == "douban" and norm_title:
+            pre = self._douban_candidates_cache.get(norm_title)
+            if pre and pre[0] > time.time():
+                candidates = list(pre[1])
 
+        if not candidates:
+            fetch_futs = []
+            pool = ThreadPoolExecutor(max_workers=6)
             try:
-                for f in as_completed(fetch_futs, timeout=2.6):
-                    try:
-                        s_obj, lst = f.result()
-                        if isinstance(lst, list) and lst:
-                            candidates.append((s_obj, lst[0]))
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+                if src_key != "douban" and src_key in src_map:
+                    s0 = src_map[src_key]
+                    fetch_futs.append(
+                        pool.submit(
+                            lambda: (s0, (_cms_request(s0["api_url"], {"ac": "detail", "ids": vod_id}, headers=s0.get("headers"), timeout=2.5) or {}).get("list"))
+                        )
+                    )
+                if not only_site and title:
+                    other_srcs = [s for s in sources if s["key"] != src_key][: (6 if src_key == "douban" else 3)]
+                    for os_src in other_srcs:
+                        def _fetch_same(s=os_src):
+                            sd = _cms_request(s["api_url"], {"ac": "detail", "wd": title}, headers=s.get("headers"), timeout=2.2)
+                            if not sd or not isinstance(sd.get("list"), list):
+                                return s, None
+                            best = None
+                            for it in sd["list"][:6]:
+                                cand_t = (it.get("vod_name") or "").strip()
+                                if cand_t.lower() == title.strip().lower() or re.sub(r"\W+", "", cand_t.lower()) == norm_title:
+                                    return s, [it]
+                                if best is None and norm_title and norm_title in re.sub(r"\W+", "", cand_t.lower()):
+                                    best = it
+                            return s, ([best] if best else None)
+                        fetch_futs.append(pool.submit(_fetch_same))
+
+                try:
+                    for f in as_completed(fetch_futs, timeout=2.6):
+                        try:
+                            s_obj, lst = f.result()
+                            if isinstance(lst, list) and lst:
+                                candidates.append((s_obj, lst[0]))
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+            if src_key == "douban" and candidates and norm_title:
+                self._douban_candidates_cache[norm_title] = (time.time() + 3 * 3600.0, list(candidates))
 
         if not candidates:
             self.store.add_log("cms", "详情解析", "failed", f"「{title}」上游详情未返回数据 (src={src_key})")

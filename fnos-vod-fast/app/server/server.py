@@ -467,26 +467,12 @@ def make_handler(ctx: AppContext):
                             media_url, _, raw_bytes = sub
                             raw_text = raw_bytes.decode("utf-8", errors="ignore").lstrip("\ufeff")
 
-            # Only proxy first segment from NAS RAM for LAN clients; external/Cloudflare Tunnel clients
-            # get ad-free M3U8 via NAS but stream all .ts segments directly from upstream CDN!
+            # Single-pass M3U8 filter + LAN 3-segment RAM override (0.ts, 1.ts, 2.ts)
             use_warm_seg = warm_seg and not self._is_external_request()
-            preview = filter_playlist(raw_text, media_url, source_key=source_key, enable_filter=enable_ad)
-            first_override = None
-            second_override = None
-            if use_warm_seg and preview.first_segment and preview.first_segment.url:
-                seg_u = preview.first_segment.url
-                if WARM_CACHE.get_warmed(seg_u, evict_large=False) or WARM_CACHE.get_shared(seg_u):
-                    seg_tok = WARM_CACHE.register_token(seg_u, source_key=source_key, ttl_sec=600.0)
-                    first_override = f"{base}/proxy/seg/{seg_tok}/0.ts"
-            if use_warm_seg and preview.second_segment_url:
-                seg2_u = preview.second_segment_url
-                if WARM_CACHE.get_warmed(seg2_u, evict_large=False):
-                    seg2_tok = WARM_CACHE.register_token(seg2_u, source_key=source_key, ttl_sec=600.0)
-                    second_override = f"{base}/proxy/seg/{seg2_tok}/1.ts"
 
             def _key_rewriter(ku: str) -> str:
                 if WARM_CACHE.get_warmed(ku, evict_large=False):
-                    kt = WARM_CACHE.register_token(ku, source_key=source_key, ttl_sec=600.0)
+                    kt = WARM_CACHE.register_token(ku, source_key=source_key, ttl_sec=900.0)
                     return f"{base}/proxy/key/{kt}/enc.key"
                 return ku
 
@@ -495,10 +481,31 @@ def make_handler(ctx: AppContext):
                 media_url,
                 source_key=source_key,
                 enable_filter=enable_ad,
-                first_seg_override_url=first_override,
-                second_seg_override_url=second_override,
                 key_url_rewriter=_key_rewriter if use_warm_seg else None,
             )
+            out_text = final_res.text
+            warm_hits = 0
+            if use_warm_seg:
+                replacements = []
+                if final_res.first_segment and final_res.first_segment.url:
+                    u0 = final_res.first_segment.url
+                    if WARM_CACHE.get_warmed(u0, evict_large=False) or WARM_CACHE.get_shared(u0):
+                        t0 = WARM_CACHE.register_token(u0, source_key=source_key, ttl_sec=900.0)
+                        replacements.append((u0, f"{base}/proxy/seg/{t0}/0.ts"))
+                if final_res.second_segment_url:
+                    u1 = final_res.second_segment_url
+                    if WARM_CACHE.get_warmed(u1, evict_large=False):
+                        t1 = WARM_CACHE.register_token(u1, source_key=source_key, ttl_sec=900.0)
+                        replacements.append((u1, f"{base}/proxy/seg/{t1}/1.ts"))
+                if final_res.third_segment_url:
+                    u2 = final_res.third_segment_url
+                    if WARM_CACHE.get_warmed(u2, evict_large=False):
+                        t2 = WARM_CACHE.register_token(u2, source_key=source_key, ttl_sec=900.0)
+                        replacements.append((u2, f"{base}/proxy/seg/{t2}/2.ts"))
+                for old_u, new_u in replacements:
+                    out_text = out_text.replace(old_u, new_u, 1)
+                    warm_hits += 1
+
             if final_res.removed_segments > 0:
                 ctx.store.add_ads_removed(source_key, final_res.removed_segments)
 
@@ -506,7 +513,7 @@ def make_handler(ctx: AppContext):
                 "proxy",
                 source_key or "播放代理",
                 "ready_1080p",
-                f"下发 M3U8 成功（总分片 {final_res.total_segments}，去广 {final_res.removed_segments}，首片预热={'命中' if first_override else '直连'}）",
+                f"下发 M3U8 成功（总分片 {final_res.total_segments}，去广 {final_res.removed_segments}，内存预热命中 {warm_hits} 片）",
                 ads_removed=final_res.removed_segments,
             )
 
@@ -529,7 +536,7 @@ def make_handler(ctx: AppContext):
                         daemon=True,
                     ).start()
 
-            self._send_bytes(final_res.text.encode("utf-8"), "application/vnd.apple.mpegurl; charset=utf-8")
+            self._send_bytes(out_text.encode("utf-8"), "application/vnd.apple.mpegurl; charset=utf-8")
 
         def _handle_proxy_key(self, token: str) -> None:
             resolved = WARM_CACHE.resolve_token(token)

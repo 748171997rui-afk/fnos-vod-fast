@@ -386,6 +386,8 @@ def probe_url(
     if mode == "warm":
         if fres.second_segment_url:
             _DRAIN_POOL.submit(_prewarm_second_segment, fres.second_segment_url, headers, timeout)
+        if fres.third_segment_url:
+            _DRAIN_POOL.submit(_prewarm_second_segment, fres.third_segment_url, headers, timeout)
         res = _probe_and_warm_segment(
             seg_url=seg.url,
             aes_key=aes_key,
