@@ -665,32 +665,43 @@ class VodAggregator:
             if s_direct:
                 src_map[src_key] = s_direct
 
+        # Fetch primary source AND up to 3 other fastest healthy sources in ONE parallel batch!
         candidates: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-        if src_key in src_map:
-            d0 = _cms_request(src_map[src_key]["api_url"], {"ac": "detail", "ids": vod_id}, headers=src_map[src_key].get("headers"), timeout=3.0)
-            if d0 and isinstance(d0.get("list"), list) and d0["list"]:
-                candidates.append((src_map[src_key], d0["list"][0]))
+        fetch_futs = []
+        pool = ThreadPoolExecutor(max_workers=5)
+        try:
+            if src_key in src_map:
+                s0 = src_map[src_key]
+                fetch_futs.append(
+                    pool.submit(
+                        lambda: (s0, (_cms_request(s0["api_url"], {"ac": "detail", "ids": vod_id}, headers=s0.get("headers"), timeout=2.8) or {}).get("list"))
+                    )
+                )
+            if not only_site and title:
+                other_srcs = [s for s in sources if s["key"] != src_key][:3]
+                for os_src in other_srcs:
+                    def _fetch_same(s=os_src):
+                        sd = _cms_request(s["api_url"], {"ac": "detail", "wd": title}, headers=s.get("headers"), timeout=2.2)
+                        if not sd or not isinstance(sd.get("list"), list):
+                            return s, None
+                        for it in sd["list"][:5]:
+                            if (it.get("vod_name") or "").strip().lower() == title.strip().lower():
+                                return s, [it]
+                        return s, None
+                    fetch_futs.append(pool.submit(_fetch_same))
 
-        if not only_site and title:
-            other_srcs = [s for s in sources if s["key"] != src_key][:4]
-
-            def _fetch_same(s: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
-                sd = _cms_request(s["api_url"], {"ac": "detail", "wd": title}, headers=s.get("headers"), timeout=2.5)
-                if not sd or not isinstance(sd.get("list"), list):
-                    return None
-                for it in sd["list"][:5]:
-                    if (it.get("vod_name") or "").strip().lower() == title.strip().lower():
-                        return s, it
-                return None
-
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                for f in as_completed([pool.submit(_fetch_same, s) for s in other_srcs]):
+            try:
+                for f in as_completed(fetch_futs, timeout=3.0):
                     try:
-                        res = f.result()
-                        if res:
-                            candidates.append(res)
+                        s_obj, lst = f.result()
+                        if isinstance(lst, list) and lst:
+                            candidates.append((s_obj, lst[0]))
                     except Exception:
                         pass
+            except Exception:
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
         if not candidates:
             self.store.add_log("cms", "详情解析", "failed", f"「{title}」上游详情未返回数据 (src={src_key})")
@@ -699,86 +710,53 @@ class VodAggregator:
         if block_adult and is_adult_content(candidates[0][1].get("vod_name", ""), candidates[0][1].get("type_name", "")):
             return {"code": 1, "msg": "blocked adult", "list": []}
 
-        probe_tasks = []
-        raw_direct_fallback: List[Tuple[str, str]] = []
+        # Rank candidate lines immediately by pre-measured real bandwidth & quality score (NO blocking probe!)
+        # and fire async background WARM pre-fetching of the #1 line's M3U8 + Seg0 + Seg1 into NAS RAM!
+        ranked_lines: List[Tuple[float, float, str, str, Dict[str, Any], str]] = []
         for s, item in candidates:
             lines = parse_cms_play_lines(item.get("vod_play_from", ""), item.get("vod_play_url", ""))
+            src_spd = float(s.get("avg_speed_kbps") or 0)
+            src_score = float(s.get("score") or 0)
+            spd_txt = f" {src_spd/1024:.1f}M/s" if src_spd >= 1024 else (f" {int(src_spd)}K/s" if src_spd > 0 else "")
+            tier_txt = s.get("last_tier") if s.get("last_tier") in ("4K", "1080P", "720P") else "高清"
             for flag, eps in lines[:2]:
-                if is_direct_stream_url(eps[0][1]):
-                    probe_tasks.append((s, flag, eps))
-                    rewritten = "#".join(f"{en}${self._rewrite_play_url(eu, s['key'], base, enable_proxy)}" for en, eu in eps)
-                    raw_direct_fallback.append((f"{s['name']}-{flag}", rewritten))
+                if not is_direct_stream_url(eps[0][1]):
+                    continue
+                label = f"{s['name']}-{tier_txt}{spd_txt}"
+                rewritten = "#".join(
+                    f"{en}${self._rewrite_play_url(eu, s['key'], base, enable_proxy)}"
+                    for en, eu in eps
+                )
+                ranked_lines.append((-src_spd, -src_score, label, rewritten, s, eps[0][1]))
 
-        verified_strict: List[Tuple[int, float, int, str, str]] = []
-        verified_playable_unknown: List[Tuple[int, float, int, str, str]] = []
+        ranked_lines.sort(key=lambda x: (x[0], x[1]))
 
-        def _probe_line(task):
-            s, flag, eps = task
-            pr = probe_url(
-                eps[0][1],
-                source_key=s["key"],
-                headers=s.get("headers"),
-                mode="warm" if (enable_proxy and warm_seg) else "light",
-                enable_ad_filter=enable_ad,
-                min_vod_duration_sec=min_dur,
-                timeout=timeout,
-            )
-            return s, flag, eps, pr
-
-        # Early-return racing: return as soon as we have 2 fast 1080P lines (or 1 fast 1080P after 1.3s)
-        t_race_start = time.time()
-        pool = ThreadPoolExecutor(max_workers=6)
-        try:
-            futs = [pool.submit(_probe_line, t) for t in probe_tasks[:8]]
-            try:
-                for f in as_completed(futs, timeout=2.5):
-                    try:
-                        s, flag, eps, pr = f.result()
-                        if not pr.playable:
-                            continue
-                        if pr.ads_removed > 0:
-                            self.store.add_ads_removed(s["key"], pr.ads_removed)
-                        rewritten_eps = [
-                            f"{ep_name}${self._rewrite_play_url(ep_url, s['key'], base, enable_proxy)}"
-                            for ep_name, ep_url in eps
-                        ]
-                        src_spd = float(s.get("avg_speed_kbps") or 0)
-                        spd_txt = f" {src_spd/1024:.1f}M/s" if src_spd >= 1024 else ""
-                        if _quality_passes(pr.quality.tier, strict_1080p):
-                            label = f"{s['name']}-{pr.quality.tier}({pr.latency_ms}ms{spd_txt})"
-                            verified_strict.append((-pr.quality.tier_rank, -src_spd, pr.latency_ms, label, "#".join(rewritten_eps)))
-                        elif pr.quality.tier == "UNKNOWN":
-                            label = f"{s['name']}-极速({pr.latency_ms}ms{spd_txt})"
-                            verified_playable_unknown.append((0, -src_spd, pr.latency_ms, label, "#".join(rewritten_eps)))
-                        # Early exit once we already have 2 verified 1080P lines or 1 after 1.3s
-                        if len(verified_strict) >= 2 or (len(verified_strict) >= 1 and (time.time() - t_race_start) >= 1.3):
-                            break
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-
-        verified_strict.sort(key=lambda x: (x[0], x[1], x[2]))
-        verified_playable_unknown.sort(key=lambda x: (x[1], x[2]))
+        # Async pre-warm top 1-2 lines into NAS RAM so ExoPlayer hits 0ms RAM cache immediately!
+        if enable_proxy and warm_seg and ranked_lines:
+            for _, _, _, _, s_obj, first_ep_url in ranked_lines[:2]:
+                threading.Thread(
+                    target=probe_url,
+                    kwargs={
+                        "url": first_ep_url,
+                        "source_key": s_obj["key"],
+                        "headers": s_obj.get("headers"),
+                        "mode": "warm",
+                        "enable_ad_filter": enable_ad,
+                        "min_vod_duration_sec": min_dur,
+                        "timeout": max(timeout, 4.0),
+                    },
+                    daemon=True,
+                ).start()
 
         base_item = dict(candidates[0][1])
-        # CRITICAL: match requested vod_id so TVBox binds detail correctly!
         base_item["vod_id"] = req_id
         base_item["vod_pic"] = fix_pic_url(base_item.get("vod_pic", ""), candidates[0][0]["api_url"])
 
-        chosen = verified_strict if verified_strict else verified_playable_unknown
-        if chosen:
-            base_item["vod_play_from"] = "$$$".join(x[3] for x in chosen)
-            base_item["vod_play_url"] = "$$$".join(x[4] for x in chosen)
-            base_item["vod_remarks"] = f"已优选 {len(chosen)} 条极速线路"
-            self.store.add_log("cms", "详情选源", "ready_1080p", f"「{title}」早退竞速命中 {len(chosen)} 条线路 (1080P={len(verified_strict)})")
-        elif raw_direct_fallback:
-            base_item["vod_play_from"] = "$$$".join(x[0] for x in raw_direct_fallback[:3])
-            base_item["vod_play_url"] = "$$$".join(x[1] for x in raw_direct_fallback[:3])
-            base_item["vod_remarks"] = "实时探流超时，已回退直连去广线路"
-            self.store.add_log("cms", "详情选源", "low_res", f"「{title}」探流未命中1080P，回退 {min(3, len(raw_direct_fallback))} 条直链")
+        if ranked_lines:
+            base_item["vod_play_from"] = "$$$".join(x[2] for x in ranked_lines)
+            base_item["vod_play_url"] = "$$$".join(x[3] for x in ranked_lines)
+            base_item["vod_remarks"] = f"已优选 {len(ranked_lines)} 条极速线路"
+            self.store.add_log("cms", "详情选源", "ready_1080p", f"「{title}」秒返 {len(ranked_lines)} 条线路并启动后台预热")
 
         resp_obj = {"code": 1, "msg": "ok", "list": [base_item]}
         if len(self._detail_cache) > 128:

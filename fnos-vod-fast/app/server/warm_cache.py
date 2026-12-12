@@ -101,6 +101,7 @@ class WarmEntry:
     data: bytes
     keep_on_read: bool
     expire_at: float
+    final_url: str = ""
 
 
 class WarmMediaCache:
@@ -138,7 +139,7 @@ class WarmMediaCache:
                 return None
             return url, source_key
 
-    def put_warmed(self, url: str, content_type: str, data: bytes, keep_on_read: bool = True) -> None:
+    def put_warmed(self, url: str, content_type: str, data: bytes, keep_on_read: bool = True, final_url: str = "") -> None:
         if not url or not data or len(data) > self.max_bytes:
             return
         now = time.time()
@@ -146,7 +147,7 @@ class WarmMediaCache:
             old = self._warmed.pop(url, None)
             if old:
                 self._cur_bytes -= len(old.data)
-            self._warmed[url] = WarmEntry(url, content_type, data, keep_on_read, now + self.ttl_sec)
+            self._warmed[url] = WarmEntry(url, content_type, data, keep_on_read, now + self.ttl_sec, final_url=final_url or url)
             self._cur_bytes += len(data)
             self._evict_locked(now)
 

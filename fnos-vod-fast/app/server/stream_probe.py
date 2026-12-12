@@ -354,7 +354,9 @@ def probe_url(
             return ProbeResult(False, int((time.time() - start_ts) * 1000), "invalid sub-playlist")
 
     if mode == "warm":
-        WARM_CACHE.put_warmed(media_url, ct or "application/vnd.apple.mpegurl", raw_bytes, keep_on_read=True)
+        WARM_CACHE.put_warmed(media_url, ct or "application/vnd.apple.mpegurl", raw_bytes, keep_on_read=True, final_url=media_url)
+        if url != media_url:
+            WARM_CACHE.put_warmed(url, ct or "application/vnd.apple.mpegurl", raw_bytes, keep_on_read=True, final_url=media_url)
 
     fres = filter_playlist(media_text, media_url, source_key=source_key, enable_filter=enable_ad_filter)
 

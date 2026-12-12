@@ -185,6 +185,13 @@ def make_handler(ctx: AppContext):
             if path in ("/", "/index.html"):
                 self._serve_index()
                 return
+            # Path-based token extraction: /api/t/<token>/cms... -> /api/cms...
+            if path.startswith("/api/t/"):
+                rest = path[len("/api/t/") :]
+                if "/" in rest:
+                    path_tok, tail = rest.split("/", 1)
+                    qs.setdefault("token", path_tok)
+                    path = "/api/" + tail
             if path == "/proxy/m3u8" or path.startswith("/proxy/m3u8/"):
                 tok = qs.get("t", "")
                 if not tok and path.startswith("/proxy/m3u8/"):
@@ -225,9 +232,9 @@ def make_handler(ctx: AppContext):
                 tok = (ctx.store.get_settings().get("access_token") or "").strip()
                 if tok:
                     for s in cfg.get("sites", []):
-                        if isinstance(s, dict) and s.get("api") and "token=" not in s["api"]:
-                            sep = "&" if "?" in s["api"] else "?"
-                            s["api"] = f"{s['api']}{sep}token={tok}"
+                        if isinstance(s, dict) and s.get("api") and "/api/cms" in s["api"]:
+                            # Put token in URL path (NO '?') so TVBox appending '?ac=detail&ids=...' never breaks!
+                            s["api"] = s["api"].replace("/api/cms", f"/api/t/{tok}/cms", 1)
                 self._send_json(cfg)
                 return
             if path == "/api/cms" or path.startswith("/api/cms/site/"):
@@ -447,7 +454,7 @@ def make_handler(ctx: AppContext):
 
             warmed = WARM_CACHE.get_warmed(url, evict_large=False)
             if warmed:
-                media_url = url
+                media_url = warmed.final_url or url
                 raw_text = warmed.data.decode("utf-8", errors="ignore")
             else:
                 fetched = http_fetch_bytes(url, max_bytes=512 * 1024, timeout=max(timeout, 6.0))
