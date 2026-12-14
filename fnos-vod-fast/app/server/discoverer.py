@@ -265,7 +265,7 @@ def _fetch_github_raw(owner: str, repo: str, branch: str, path: str) -> Optional
     return None
 
 
-def discover_from_github_recent(days: int = 180, max_repos: int = 30, max_sources: int = 100) -> Dict[str, Any]:
+def discover_from_github_recent(days: int = 180, max_repos: int = 30, max_sources: int = 100, page: int = 1) -> Dict[str, Any]:
     """Search GitHub for TVBox/VOD repos updated within the last `days` days and stop once `max_sources` reached."""
     since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
     queries = [
@@ -277,7 +277,7 @@ def discover_from_github_recent(days: int = 180, max_repos: int = 30, max_source
     seen_repos: Set[str] = set()
 
     for q in queries:
-        api = f"https://api.github.com/search/repositories?q={quote(q)}&sort=updated&order=desc&per_page=20"
+        api = f"https://api.github.com/search/repositories?q={quote(q)}&sort=updated&order=desc&per_page=20&page={max(1, page)}"
         txt = _http_get_text(api, ua=BROWSER_UA, timeout=8.0)
         if not txt:
             continue

@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode, urljoin, urlparse
 from urllib.request import Request, urlopen
 
-from db import Store
+from db import PRESET_SOURCES, Store
 from discoverer import discover_from_github_recent, discover_from_zoo
 from douban import douban_classes, fetch_douban_page
 from stream_probe import DEFAULT_UA, ProbeResult, is_direct_stream_url, is_hls_url, probe_url
@@ -502,10 +502,82 @@ class VodAggregator:
             remaining = len(self.store.list_sources())
             self.discover_message = f"完成：{'，'.join(summary_parts)}；当前真1080P达标 {ready_cnt} 个 / 共 {remaining} 个源"
             self.store.add_log("discover", "一键抓取", "info", self.discover_message)
+            # If still below top_fast_limit (default 8), auto-replenish across remaining channels until >= 8!
+            min_required = max(1, int(settings.get("top_fast_limit", 8) or 8))
+            if ready_cnt < min_required:
+                self._replenish_until_enough(min_required, skip_modes={mode} if mode in ("zoo",) else set())
             return {"ok": True, "discovered": len(added_keys), "message": self.discover_message}
         finally:
             self._discovering = False
             self._discover_lock.release()
+
+    def _probe_candidate_list(self, candidates: List[Dict[str, Any]], stop_at: int) -> int:
+        """Upsert deduplicated candidates and probe in batches until count_ready_1080p() >= stop_at."""
+        existing_urls = {s["api_url"].lower() for s in self.store.list_sources()}
+        added_keys: List[str] = []
+        for s in candidates:
+            if is_adult_content(s.get("name", ""), "", s.get("api_url", "")):
+                continue
+            u_low = s["api_url"].lower()
+            if u_low in existing_urls:
+                continue
+            existing_urls.add(u_low)
+            saved = self.store.upsert_source(s["key"], s["name"], s["api_url"], s.get("headers") or {})
+            added_keys.append(saved["key"])
+
+        if not added_keys:
+            return 0
+        to_probe = [s for s in self.store.list_sources() if s["key"] in set(added_keys)]
+        batch_size = 5
+        for i in range(0, len(to_probe), batch_size):
+            if self.store.count_ready_1080p() >= stop_at:
+                break
+            batch = to_probe[i : i + batch_size]
+            with ThreadPoolExecutor(max_workers=batch_size, thread_name_prefix="replenish-probe") as pool:
+                futs = [pool.submit(self.probe_single_source, s) for s in batch]
+                for f in as_completed(futs):
+                    try:
+                        f.result()
+                    except Exception:
+                        pass
+        return len(added_keys)
+
+    def _replenish_until_enough(self, min_required: int = 8, skip_modes: Optional[set] = None) -> None:
+        """Auto-replenish loop: Presets (31) -> zoo.ink -> GitHub page 1..3 until ready_1080p >= min_required."""
+        skip = skip_modes or set()
+        settings = self.store.get_settings()
+        gh_max = int(settings.get("github_max_sources", 100) or 100)
+
+        # Stage 1: Ensure all 31 curated presets have been tried
+        if self.store.count_ready_1080p() < min_required and "presets" not in skip:
+            self.discover_message = f"真1080P不足 {min_required} 个（当前 {self.store.count_ready_1080p()}），自动补导 31 个精选内置源并测速..."
+            self.store.add_log("replenish", "自动补源", "info", self.discover_message)
+            self._probe_candidate_list(list(PRESET_SOURCES), stop_at=min_required)
+
+        # Stage 2: Crawl zoo.ink if still < min_required
+        if self.store.count_ready_1080p() < min_required and "zoo" not in skip:
+            self.discover_message = f"真1080P仍不足 {min_required} 个（当前 {self.store.count_ready_1080p()}），自动抓取 zoo.ink 补源..."
+            self.store.add_log("replenish", "自动补源", "info", self.discover_message)
+            zres = discover_from_zoo()
+            if zres.get("ok"):
+                self._probe_candidate_list(zres.get("sources", []), stop_at=min_required)
+
+        # Stage 3: Paginated GitHub recent 6-month crawl (pages 1..3) until ready_1080p >= min_required
+        for page in (1, 2, 3):
+            if self.store.count_ready_1080p() >= min_required:
+                break
+            self.discover_message = f"真1080P不足 {min_required} 个（当前 {self.store.count_ready_1080p()}），自动循环抓取 GitHub 第 {page} 页..."
+            self.store.add_log("replenish", "自动补源", "info", self.discover_message)
+            gres = discover_from_github_recent(days=180, max_sources=gh_max, page=page)
+            if not gres.get("ok") or not gres.get("sources"):
+                break
+            added = self._probe_candidate_list(gres.get("sources", []), stop_at=min_required)
+            if added == 0:
+                continue
+
+        final_cnt = self.store.count_ready_1080p()
+        self.discover_message = f"保底补源结束：当前真 1080P 达标源 {final_cnt} 个（目标 ≥ {min_required} 个）"
+        self.store.add_log("replenish", "自动补源", "ready_1080p" if final_cnt >= min_required else "low_res", self.discover_message)
 
     def scan_all_sources(self, force_full: bool = False) -> List[Dict[str, Any]]:
         if not self._scan_lock.acquire(blocking=False):
@@ -513,10 +585,12 @@ class VodAggregator:
         self._scanning = True
         try:
             settings = self.store.get_settings()
-            target_1080p = int(settings.get("target_1080p_count", 30) or 30)
+            target_1080p = int(settings.get("target_1080p_count", 15) or 15)
+            min_required = max(1, int(settings.get("top_fast_limit", 8) or 8))
             sources = [s for s in self.store.list_sources() if s["enabled"]]
             if not sources:
-                return []
+                self._replenish_until_enough(min_required)
+                return self.store.list_sources()
 
             if not force_full:
                 if self.store.count_ready_1080p() >= target_1080p:
@@ -541,12 +615,12 @@ class VodAggregator:
                             f.result()
                         except Exception:
                             pass
-            self.store.add_log(
-                "scanner",
-                "全量筛选",
-                "info",
-                f"测速完成：当前真 1080P 达标源 {self.store.count_ready_1080p()} 个",
-            )
+
+            cur_ready = self.store.count_ready_1080p()
+            self.store.add_log("scanner", "全量筛选", "info", f"测速完成：当前真 1080P 达标源 {cur_ready} 个")
+            # Auto-replenish if ready_1080p dropped below top_fast_limit (default 8)!
+            if cur_ready < min_required:
+                self._replenish_until_enough(min_required)
             return self.store.list_sources()
         finally:
             self._scanning = False

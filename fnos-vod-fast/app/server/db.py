@@ -42,17 +42,39 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "access_token": "",            # Optional token to protect Web UI & APIs on public internet
 }
 
-# Built-in curated fast CMS presets (users can import with one click or add their own)
+# Built-in curated fast CMS presets (merged all 31 direct CMS sources from Summer-Tv)
 PRESET_SOURCES = [
     {"key": "dyttzy", "name": "电影天堂", "api_url": "http://caiji.dyttzyapi.com/api.php/provide/vod/"},
     {"key": "bfzy", "name": "暴风资源", "api_url": "https://bfzyapi.com/api.php/provide/vod/"},
-    {"key": "ffzy", "name": "非凡资源", "api_url": "https://api.ffzyapi.com/api.php/provide/vod/"},
     {"key": "tyyszy", "name": "天涯资源", "api_url": "https://tyyszy.com/api.php/provide/vod/"},
+    {"key": "ffzy", "name": "非凡影视", "api_url": "https://api.ffzyapi.com/api.php/provide/vod/"},
     {"key": "360zy", "name": "360资源", "api_url": "https://360zy.com/api.php/provide/vod/"},
     {"key": "maotaizy", "name": "茅台资源", "api_url": "https://caiji.maotaizy.cc/api.php/provide/vod/"},
     {"key": "wolong", "name": "卧龙资源", "api_url": "https://wolongzyw.com/api.php/provide/vod/"},
+    {"key": "jisu", "name": "极速资源", "api_url": "https://jszyapi.com/api.php/provide/vod/"},
+    {"key": "dbzy", "name": "豆瓣资源", "api_url": "https://dbzy.tv/api.php/provide/vod/"},
+    {"key": "mozhua", "name": "魔爪资源", "api_url": "https://mozhuazy.com/api.php/provide/vod/"},
+    {"key": "mdzy", "name": "魔都资源", "api_url": "https://www.mdzyapi.com/api.php/provide/vod/"},
+    {"key": "zuid", "name": "最大资源", "api_url": "https://api.zuidapi.com/api.php/provide/vod/"},
+    {"key": "yinghua", "name": "樱花资源", "api_url": "https://m3u8.apiyhzy.com/api.php/provide/vod/"},
+    {"key": "wujin", "name": "无尽资源", "api_url": "https://api.wujinapi.me/api.php/provide/vod/"},
+    {"key": "wwzy", "name": "旺旺短剧", "api_url": "https://wwzy.tv/api.php/provide/vod/"},
+    {"key": "ikun", "name": "iKun资源", "api_url": "https://ikunzyapi.com/api.php/provide/vod/"},
     {"key": "lzzy", "name": "量子资源", "api_url": "https://cj.lziapi.com/api.php/provide/vod/"},
+    {"key": "bdzy", "name": "百度资源", "api_url": "https://api.apibdzy.com/api.php/provide/vod/"},
     {"key": "hongniu", "name": "红牛资源", "api_url": "https://www.hongniuzy2.com/api.php/provide/vod/"},
+    {"key": "xinlangaa", "name": "新浪资源", "api_url": "https://api.xinlangapi.com/xinlangapi.php/provide/vod/"},
+    {"key": "ckzy", "name": "CK资源", "api_url": "https://ckzy.me/api.php/provide/vod/"},
+    {"key": "ukuapi", "name": "U酷资源", "api_url": "https://api.ukuapi.com/api.php/provide/vod/"},
+    {"key": "1080zyk", "name": "1080资源", "api_url": "https://api.1080zyku.com/inc/apijson.php/"},
+    {"key": "hhzyapi", "name": "豪华资源", "api_url": "https://hhzyapi.com/api.php/provide/vod/"},
+    {"key": "subocaiji", "name": "速博资源", "api_url": "https://subocaiji.com/api.php/provide/vod/"},
+    {"key": "p2100", "name": "飘零资源", "api_url": "https://p2100.net/api.php/provide/vod/"},
+    {"key": "aqyzy", "name": "爱奇艺资源", "api_url": "https://iqiyizyapi.com/api.php/provide/vod/"},
+    {"key": "yzzy", "name": "优质资源", "api_url": "https://api.yzzy-api.com/inc/apijson.php/"},
+    {"key": "rycj", "name": "如意资源", "api_url": "https://cj.rycjapi.com/api.php/provide/vod/"},
+    {"key": "jinyingzy", "name": "金鹰点播", "api_url": "https://jinyingzy.com/api.php/provide/vod/"},
+    {"key": "guangsuapi", "name": "光速资源", "api_url": "https://api.guangsuapi.com/api.php/provide/vod/"},
 ]
 
 
