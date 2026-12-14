@@ -30,12 +30,12 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "enable_m3u8_proxy": True,     # Proxy M3U8 text through NAS for ad removal + warm first segment
     "enable_warm_first_seg": True, # Pre-warm first .ts segment into NAS RAM for instant playback
     "enable_douban_home": True,    # Use Douban hot movie/TV wall on home page
-    "target_1080p_count": 15,      # Stop probing once this many ultra-fast 1080P sources exist
-    "top_fast_limit": 8,           # Only expose & use the fastest Top N sources
-    "github_max_sources": 100,     # Stop GitHub discovery once this many sources collected
+    "target_1080p_count": 100,     # Initial deduplicated source pool target (100 sources)
+    "top_fast_limit": 8,           # Active Top N fastest sources (default 8)
+    "github_max_sources": 100,     # Max sources per GitHub crawl round
     "daily_scan_hour": 2,          # Daily full scan hour (02:00 local time)
     "probe_timeout_sec": 3.5,      # HTTP probe timeout
-    "min_speed_kbps": 0,           # Optional hard floor (KB/s); 0 = rank all playable 1080P and pick fastest Top N
+    "min_speed_kbps": 600,         # Minimum sustained bandwidth (KB/s) for Top 8 qualification
     "max_seek_ms": 0,              # Optional max seek latency (ms); 0 = rank by seek speed without hard drop
     "min_vod_duration_sec": 90,    # Block fake short VOD clips (<90s)
     "public_base_url": "",         # Optional override e.g. https://tv.rui.kdns.fr

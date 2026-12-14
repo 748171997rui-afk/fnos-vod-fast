@@ -310,8 +310,13 @@ def make_handler(ctx: AppContext):
                 self._send_json({"ok": True})
                 return
 
-            if path == "/api/scan":
-                threading.Thread(target=ctx.aggregator.scan_all_sources, kwargs={"force_full": True}, daemon=True).start()
+            if path == "/api/scan" or path == "/api/league/recheck":
+                threading.Thread(target=ctx.aggregator.recheck_top_and_promote, daemon=True).start()
+                self._send_json({"ok": True, "scanning": True})
+                return
+
+            if path == "/api/league/init100":
+                threading.Thread(target=ctx.aggregator.initialize_100_pool_and_rank, daemon=True).start()
                 self._send_json({"ok": True, "scanning": True})
                 return
 
@@ -410,7 +415,27 @@ def make_handler(ctx: AppContext):
             base = (settings.get("public_base_url") or self._base_url()).rstrip("/")
             tok = (settings.get("access_token") or "").strip()
             tok_q = f"?token={tok}" if tok else ""
-            ready_1080p = sum(1 for s in sources if s["enabled"] and s["status"] == "ready_1080p")
+            top_n = max(1, int(settings.get("top_fast_limit", 8) or 8))
+            ready_rank = 0
+            bench_cnt = 0
+            for s in sources:
+                if s["enabled"] and s["status"] == "ready_1080p" and not s["is_circuit_open"]:
+                    ready_rank += 1
+                    if ready_rank <= top_n:
+                        s["league_role"] = "top"
+                        s["league_rank"] = ready_rank
+                    else:
+                        s["league_role"] = "bench"
+                        s["league_rank"] = ready_rank
+                        bench_cnt += 1
+                else:
+                    s["league_role"] = "bench" if s["status"] == "pending" else "other"
+                    s["league_rank"] = 0
+                    if s["status"] == "pending":
+                        bench_cnt += 1
+
+            ready_1080p = ready_rank
+            active_top = min(ready_1080p, top_n)
             circuit_open = sum(1 for s in sources if s["is_circuit_open"])
             ads_total = sum(int(s.get("ads_removed_total") or 0) for s in sources)
             self._send_json(
@@ -420,6 +445,9 @@ def make_handler(ctx: AppContext):
                     "stats": {
                         "total_sources": len(sources),
                         "ready_1080p": ready_1080p,
+                        "active_top": active_top,
+                        "top_limit": top_n,
+                        "bench_count": bench_cnt,
                         "circuit_open": circuit_open,
                         "ads_removed_total": ads_total,
                         "cache": WARM_CACHE.stats(),

@@ -130,19 +130,19 @@
         </div>
       </div>
       <div class="actions">
+        <button class="primary" id="btnInit100" onclick="triggerInit100()">🚀 100源海选Top8</button>
+        <button class="secondary" id="btnScan" onclick="triggerScan()">⚡ 复测主力Top8(自动递补)</button>
         <button class="secondary" id="btnZoo" onclick="triggerDiscover('zoo')">🕷️ 抓取 zoo.ink</button>
-        <button class="secondary" id="btnGh" onclick="triggerDiscover('github')">🐙 抓取 GitHub 近半年</button>
-        <button class="secondary" onclick="importPresets()">导入内置源</button>
-        <button class="primary" id="btnScan" onclick="triggerScan()">全量筛选测速</button>
+        <button class="secondary" id="btnGh" onclick="triggerDiscover('github')">🐙 抓取 GitHub</button>
         <button class="danger" onclick="pruneFailed()">清理失效源</button>
         <button onclick="loadDashboard()">刷新</button>
       </div>
     </header>
 
     <div class="grid-4">
-      <div class="stat-card"><div class="label">已添加影视源</div><div class="val c-blue" id="stTotal">0</div></div>
-      <div class="stat-card"><div class="label">达标真 1080P 极速源</div><div class="val c-green" id="st1080">0</div></div>
-      <div class="stat-card"><div class="label">熔断隔离源</div><div class="val c-red" id="stCircuit">0</div></div>
+      <div class="stat-card"><div class="label">🏆 主力真 1080P 极速源</div><div class="val c-green" id="st1080">0 / 8</div></div>
+      <div class="stat-card"><div class="label">⏳ 候补梯队源</div><div class="val c-blue" id="stBench">0</div></div>
+      <div class="stat-card"><div class="label">总源池</div><div class="val" id="stTotal">0</div></div>
       <div class="stat-card"><div class="label">累计切除广告切片</div><div class="val c-accent" id="stAds">0</div></div>
     </div>
 
@@ -346,18 +346,19 @@
 
     function statusBadge(s) {
       if (s.is_circuit_open) return `<span class="badge b-fail">熔断中 (${Math.ceil(s.cool_remaining_sec/60)}分)</span>`;
-      if (s.status === 'ready_1080p') return '<span class="badge b-1080">真1080P达标</span>';
+      if (s.league_role === 'top') return `<span class="badge b-1080">🏆 主力 #${s.league_rank}</span>`;
+      if (s.status === 'ready_1080p') return `<span class="badge b-720">⏳ 候补 #${s.league_rank}</span>`;
       if (s.status === 'ready_720p') return '<span class="badge b-720">720P兜底</span>';
       if (s.status === 'low_res') return '<span class="badge b-low">画质未达标</span>';
       if (s.status === 'failed') return `<span class="badge b-fail" title="${s.last_error||''}">探测失败</span>`;
-      return '<span class="badge b-pend">待检测</span>';
+      return '<span class="badge b-pend">⏳ 待测候补</span>';
     }
 
     async function loadDashboard() {
       const d = await api('/api/dashboard');
       document.getElementById('stTotal').textContent = d.stats.total_sources;
-      document.getElementById('st1080').textContent = d.stats.ready_1080p;
-      document.getElementById('stCircuit').textContent = d.stats.circuit_open;
+      document.getElementById('st1080').textContent = `${d.stats.active_top ?? d.stats.ready_1080p} / ${d.stats.top_limit ?? 8}`;
+      document.getElementById('stBench').textContent = d.stats.bench_count ?? 0;
       document.getElementById('stAds').textContent = d.stats.ads_removed_total;
       document.getElementById('urlTvbox').textContent = d.urls.tvbox_json;
       document.getElementById('urlCms').textContent = d.urls.super_cms;
@@ -388,6 +389,7 @@
         scanEl.textContent = `内存预热缓存 ${(d.stats.cache.warmed_bytes/1024).toFixed(0)} KB`;
       }
       document.getElementById('btnScan').disabled = !!d.scanning;
+      document.getElementById('btnInit100').disabled = !!d.scanning;
       document.getElementById('btnZoo').disabled = !!d.scanning;
       document.getElementById('btnGh').disabled = !!d.scanning;
 
@@ -517,9 +519,15 @@
       loadDashboard();
     }
 
+    async function triggerInit100() {
+      await api('/api/league/init100', { method: 'POST', body: '{}' });
+      toast('已启动 100 源去重海选并自动排定主力 Top 8 + 候补梯队...');
+      loadDashboard();
+    }
+
     async function triggerScan() {
-      await api('/api/scan', { method: 'POST', body: '{}' });
-      toast('已启动后台全量筛选，失效源将按策略处理...');
+      await api('/api/league/recheck', { method: 'POST', body: '{}' });
+      toast('已启动主力 Top 8 复测（不达标将淘汰并由候补自动递补）...');
       loadDashboard();
     }
 

@@ -128,6 +128,7 @@ class VodAggregator:
         self._detail_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._search_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._douban_candidates_cache: Dict[str, Tuple[float, List[Tuple[Dict[str, Any], Dict[str, Any]]]]] = {}
+        self._gh_page_cursor = 1
         self._stop_event = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
         self._prewarm_thread: Optional[threading.Thread] = None
@@ -286,29 +287,203 @@ class VodAggregator:
             try:
                 self.store.add_log("scheduler", "定时巡检", "info", f"开始执行 {label}")
                 if kind == "peak":
-                    self.scan_top_peak(limit=15)
+                    self.recheck_top_and_promote()
                 else:
-                    self.scan_all_sources(force_full=True)
+                    self.recheck_top_and_promote()
             except Exception as exc:
                 self.store.add_log("scheduler", "定时巡检", "failed", f"定时巡检异常: {exc}")
 
-    def scan_top_peak(self, limit: int = 15) -> List[Dict[str, Any]]:
-        """Evening-peak (20:30) lightweight re-benchmark of Top N sources without deleting on temporary slowness."""
+    def fill_pool_to_100(self, target_pool: int = 100) -> int:
+        """
+        Crawl deduplicated CMS sources from Presets (31) -> zoo.ink -> GitHub (paginated)
+        until total deduplicated sources in DB reaches `target_pool` (100).
+        Returns number of newly added sources.
+        """
+        existing_urls = {s["api_url"].lower() for s in self.store.list_sources()}
+        added = 0
+
+        def _ingest(items: List[Dict[str, Any]]) -> int:
+            nonlocal added
+            cnt = 0
+            for s in items:
+                if len(existing_urls) >= target_pool:
+                    break
+                if is_adult_content(s.get("name", ""), "", s.get("api_url", "")):
+                    continue
+                u_low = s["api_url"].lower()
+                if u_low in existing_urls:
+                    continue
+                existing_urls.add(u_low)
+                self.store.upsert_source(s["key"], s["name"], s["api_url"], s.get("headers") or {})
+                added += 1
+                cnt += 1
+            return cnt
+
+        # 1. Curated 31 presets
+        if len(existing_urls) < target_pool:
+            self.discover_message = f"正在填充候选池（{len(existing_urls)}/{target_pool}）：导入 31 个精选内置源..."
+            _ingest(list(PRESET_SOURCES))
+
+        # 2. zoo.ink
+        if len(existing_urls) < target_pool:
+            self.discover_message = f"正在填充候选池（{len(existing_urls)}/{target_pool}）：抓取 zoo.ink/tvbox.html..."
+            self.store.add_log("pool", "海选抓取", "info", self.discover_message)
+            zres = discover_from_zoo()
+            if zres.get("ok"):
+                _ingest(zres.get("sources", []))
+
+        # 3. GitHub recent 6-month paginated crawl until pool reaches target_pool (max 4 pages per refill)
+        for _ in range(4):
+            if len(existing_urls) >= target_pool:
+                break
+            page = self._gh_page_cursor
+            self._gh_page_cursor = (self._gh_page_cursor % 6) + 1
+            need = max(20, target_pool - len(existing_urls))
+            self.discover_message = f"正在填充候选池（{len(existing_urls)}/{target_pool}）：抓取 GitHub 近半年第 {page} 页..."
+            self.store.add_log("pool", "海选抓取", "info", self.discover_message)
+            gres = discover_from_github_recent(days=180, max_sources=need, page=page)
+            if not gres.get("ok") or not gres.get("sources"):
+                break
+            got = _ingest(gres.get("sources", []))
+            if got == 0:
+                continue
+
+        self.store.add_log(
+            "pool",
+            "海选抓取",
+            "info",
+            f"候选池填充完成：新增 {added} 条去重源，当前池总量 {len(existing_urls)} 条",
+        )
+        return added
+
+    def initialize_100_pool_and_rank(self) -> List[Dict[str, Any]]:
+        """
+        First-run / Full League Init:
+        1. Fill deduplicated pool to 100 sources.
+        2. Benchmark all 100 sources concurrently (eliminating dead/slow ones).
+        3. Top 8 fastest true-1080P become active主力, #9+ stay as 候补梯队.
+        """
         if not self._scan_lock.acquire(blocking=False):
             return self.store.list_sources()
         self._scanning = True
         try:
-            top_sources = [s for s in self.store.list_sources() if s["enabled"]][:limit]
-            if not top_sources:
-                return []
-            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="peak-scan") as pool:
-                futs = [pool.submit(self.probe_single_source, s, False) for s in top_sources]
-                for f in as_completed(futs):
-                    try:
-                        f.result()
-                    except Exception:
-                        pass
-            self.store.add_log("scheduler", "晚高峰复测", "info", f"晚高峰 Top {len(top_sources)} 带宽复测完成，已按晚高峰实测速度重排")
+            self.fill_pool_to_100(target_pool=100)
+            all_srcs = [s for s in self.store.list_sources() if s["enabled"]]
+            self.discover_message = f"已凑齐 {len(all_srcs)} 条去重源，正在并发海选测速并排出主力 Top 8 + 候补梯队..."
+            self.store.add_log("league", "100源海选", "info", self.discover_message)
+
+            batch_size = 6
+            done_cnt = 0
+            for i in range(0, len(all_srcs), batch_size):
+                batch = all_srcs[i : i + batch_size]
+                with ThreadPoolExecutor(max_workers=batch_size, thread_name_prefix="init100") as pool:
+                    futs = [pool.submit(self.probe_single_source, s, True, True) for s in batch]
+                    for f in as_completed(futs):
+                        done_cnt += 1
+                        try:
+                            f.result()
+                        except Exception:
+                            pass
+                self.discover_message = f"100源海选测速进度：{done_cnt}/{len(all_srcs)}（已达标真1080P：{self.store.count_ready_1080p()} 个）"
+
+            ready = self.store.count_ready_1080p()
+            top_n = max(1, int(self.store.get_settings().get("top_fast_limit", 8) or 8))
+            bench_cnt = max(0, ready - top_n)
+            self.discover_message = f"100源海选完成：主力 Top {min(ready, top_n)} 已就位，候补梯队 {bench_cnt} 个"
+            self.store.add_log("league", "100源海选", "ready_1080p", self.discover_message)
+            return self.store.list_sources()
+        finally:
+            self._scanning = False
+            self._scan_lock.release()
+
+    def recheck_top_and_promote(self) -> List[Dict[str, Any]]:
+        """
+        Subsequent League Maintenance:
+        1. Re-test ONLY the current Top 8 active sources.
+        2. Any Top 8 source that fails or drops below min_speed_kbps is eliminated.
+        3. Promote & test bench candidates (#9+ / pending) one batch at a time until Top 8 is full.
+        4. If bench runs out and still < 8 active sources, automatically refill pool and continue promoting!
+        """
+        if not self._scan_lock.acquire(blocking=False):
+            return self.store.list_sources()
+        self._scanning = True
+        try:
+            settings = self.store.get_settings()
+            top_n = max(1, int(settings.get("top_fast_limit", 8) or 8))
+
+            all_enabled = [s for s in self.store.list_sources() if s["enabled"]]
+            ready_now = [s for s in all_enabled if s["status"] == "ready_1080p"]
+
+            # If we have no active sources yet, run initial 100-pool fill first
+            if not ready_now and len(all_enabled) < top_n:
+                self.fill_pool_to_100(target_pool=100)
+                all_enabled = [s for s in self.store.list_sources() if s["enabled"]]
+
+            # Step 1: Test ONLY current Top 8 active sources
+            top_active = ready_now[:top_n]
+            tested_keys = set()
+            if top_active:
+                self.discover_message = f"正在复测当前主力前 {len(top_active)} 名（不达标将淘汰并由候补递补）..."
+                self.store.add_log("league", "主力复测", "info", self.discover_message)
+                with ThreadPoolExecutor(max_workers=4, thread_name_prefix="top8-check") as pool:
+                    futs = [pool.submit(self.probe_single_source, s, True, True) for s in top_active]
+                    for s in top_active:
+                        tested_keys.add(s["key"])
+                    for f in as_completed(futs):
+                        try:
+                            f.result()
+                        except Exception:
+                            pass
+
+            # Step 2: Promote from bench until we have `top_n` verified passing active sources
+            # Up to 2 refill rounds if bench runs dry
+            for refill_round in range(3):
+                while True:
+                    cur_ready = [s for s in self.store.list_sources() if s["enabled"] and s["status"] == "ready_1080p"]
+                    verified_active = [s for s in cur_ready if s["key"] in tested_keys]
+                    if len(verified_active) >= top_n:
+                        break
+
+                    # Pick untested bench candidates: existing ready_1080p bench (#9+) first, then pending/others
+                    bench = [
+                        s for s in self.store.list_sources()
+                        if s["enabled"] and s["key"] not in tested_keys
+                    ]
+                    bench.sort(key=lambda s: (0 if s["status"] == "ready_1080p" else (1 if s["status"] == "pending" else 2), -s["score"]))
+                    if not bench:
+                        break
+
+                    need = top_n - len(verified_active)
+                    batch = bench[: max(need, 4)]
+                    self.discover_message = f"主力缺 {need} 名，正在测试 {len(batch)} 个候补源递补..."
+                    self.store.add_log("league", "候补递补", "info", self.discover_message)
+                    with ThreadPoolExecutor(max_workers=len(batch), thread_name_prefix="bench-promo") as pool:
+                        futs = [pool.submit(self.probe_single_source, s, True, True) for s in batch]
+                        for s in batch:
+                            tested_keys.add(s["key"])
+                        for f in as_completed(futs):
+                            try:
+                                f.result()
+                            except Exception:
+                                pass
+
+                # Check if Top N is now full
+                cur_ready = [s for s in self.store.list_sources() if s["enabled"] and s["status"] == "ready_1080p"]
+                verified_active = [s for s in cur_ready if s["key"] in tested_keys]
+                if len(verified_active) >= top_n or refill_round >= 2:
+                    break
+
+                # Bench ran dry and still < top_n -> auto crawl more sources!
+                self.discover_message = f"候补名单已耗尽（当前达标 {len(verified_active)}/{top_n}），正在自动新一轮抓取补源..."
+                self.store.add_log("league", "自动补抓", "info", self.discover_message)
+                added = self.fill_pool_to_100(target_pool=100)
+                if added == 0:
+                    break
+
+            final_ready = self.store.count_ready_1080p()
+            bench_left = max(0, final_ready - top_n)
+            self.discover_message = f"主力复测与递补完成：主力 Top {min(final_ready, top_n)}/{top_n} 全部达标，剩余候补 {bench_left} 个"
+            self.store.add_log("league", "主力复测", "ready_1080p" if final_ready >= top_n else "low_res", self.discover_message)
             return self.store.list_sources()
         finally:
             self._scanning = False
@@ -316,7 +491,7 @@ class VodAggregator:
 
     # ---------------- Background Screening ----------------
 
-    def probe_single_source(self, source: Dict[str, Any], allow_auto_delete: bool = True) -> Dict[str, Any]:
+    def probe_single_source(self, source: Dict[str, Any], allow_auto_delete: bool = True, eliminate_slow: bool = False) -> Dict[str, Any]:
         settings = self.store.get_settings()
         timeout = float(settings.get("probe_timeout_sec", 3.5))
         strict_1080p = bool(settings.get("strict_1080p", True))
@@ -417,15 +592,15 @@ class VodAggregator:
                 avg_seg_sec=best_probe.avg_seg_sec,
             )
         else:
-            # Never auto-delete a source that failed only because of optional speed/seek threshold
             is_threshold_only = ("带宽不足" in last_err) or ("拖条延迟过高" in last_err)
+            should_del = auto_delete_failed and (eliminate_slow or not is_threshold_only)
             self.store.record_probe_result(
                 source["key"],
                 ok=False,
                 latency_ms=int((time.time() - t0) * 1000),
                 error=last_err,
                 strict_1080p=strict_1080p,
-                auto_delete_failed=(auto_delete_failed and not is_threshold_only),
+                auto_delete_failed=should_del,
             )
         return self.store.get_source(source["key"]) or {"key": source["key"], "deleted": True}
 
