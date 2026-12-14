@@ -13,11 +13,12 @@ import signal
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from aggregator import VodAggregator
 from db import PRESET_SOURCES, Store
+from disk_cache import LanStreamAccelerator
 from hls_filter import filter_playlist, is_master_playlist, select_best_variant
 from stream_probe import http_fetch_bytes, probe_url
 from warm_cache import WARM_CACHE
@@ -27,6 +28,8 @@ class AppContext:
     def __init__(self, data_dir: str, www_dir: str):
         self.store = Store(data_dir)
         self.aggregator = VodAggregator(self.store)
+        settings = self.store.get_settings()
+        self.lan_accel = LanStreamAccelerator(data_dir, max_disk_gb=float(settings.get("disk_cache_gb", 10) or 10))
         self.www_dir = www_dir
         self.aggregator.start_scheduler()
 
@@ -167,9 +170,10 @@ def make_handler(ctx: AppContext):
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 return
-            if path.startswith("/proxy/seg"):
+            if path.startswith("/proxy/seg") or path.startswith("/proxy/s/"):
                 self.send_response(200)
                 self.send_header("Content-Type", "video/mp2t")
+                self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 return
@@ -198,6 +202,30 @@ def make_handler(ctx: AppContext):
                     parts = path[len("/proxy/m3u8/") :].split("/")
                     tok = parts[0] if parts else ""
                 self._handle_proxy_m3u8(tok)
+                return
+            if path.startswith("/proxy/s/"):
+                parts = path[len("/proxy/s/") :].split("/")
+                if len(parts) >= 2:
+                    tok = parts[0]
+                    try:
+                        idx = int(parts[1].split(".", 1)[0])
+                    except Exception:
+                        idx = -1
+                    self._handle_lan_seg(tok, idx)
+                    return
+                self._send_json({"error": "bad seg path"}, status=400)
+                return
+            if path.startswith("/proxy/k/"):
+                parts = path[len("/proxy/k/") :].split("/")
+                if len(parts) >= 2:
+                    tok = parts[0]
+                    try:
+                        kidx = int(parts[1].split(".", 1)[0])
+                    except Exception:
+                        kidx = -1
+                    self._handle_lan_key(tok, kidx)
+                    return
+                self._send_json({"error": "bad key path"}, status=400)
                 return
             if path == "/proxy/seg" or path.startswith("/proxy/seg/"):
                 tok = qs.get("t", "")
@@ -333,6 +361,11 @@ def make_handler(ctx: AppContext):
                 self._send_json({"ok": True, "removed": removed})
                 return
 
+            if path == "/api/cache/clear":
+                removed = ctx.lan_accel.disk.clear_all()
+                self._send_json({"ok": True, "removed_streams": removed})
+                return
+
             if path == "/api/probe":
                 url = (body.get("url") or "").strip()
                 settings = ctx.store.get_settings()
@@ -377,6 +410,8 @@ def make_handler(ctx: AppContext):
             if parsed.path == "/api/settings":
                 body = self._read_json_body()
                 updated = ctx.store.update_settings(body)
+                if "disk_cache_gb" in updated:
+                    ctx.lan_accel.disk.set_max_gb(float(updated.get("disk_cache_gb", 10) or 10))
                 self._send_json({"ok": True, "settings": updated})
                 return
             self._send_json({"error": "not found"}, status=404)
@@ -451,6 +486,7 @@ def make_handler(ctx: AppContext):
                         "circuit_open": circuit_open,
                         "ads_removed_total": ads_total,
                         "cache": WARM_CACHE.stats(),
+                        "disk_cache": ctx.lan_accel.disk.stats(),
                     },
                     "urls": {
                         "tvbox_json": f"{base}/api/tvbox.json",
@@ -495,55 +531,76 @@ def make_handler(ctx: AppContext):
                             media_url, _, raw_bytes = sub
                             raw_text = raw_bytes.decode("utf-8", errors="ignore").lstrip("\ufeff")
 
-            # Single-pass M3U8 filter + LAN 3-segment RAM override (0.ts, 1.ts, 2.ts)
-            use_warm_seg = warm_seg and not self._is_external_request()
+            # LAN Full-Segment Sliding-Window Accelerator (v2.0.0) vs External Lightweight M3U8-Only Proxy
+            is_ext = self._is_external_request()
+            use_lan_accel = (not is_ext) and bool(settings.get("enable_lan_accelerator", True))
+            enable_full_disk = bool(settings.get("enable_full_disk_cache", True))
+            use_warm_seg = warm_seg and (not is_ext)
 
-            def _key_rewriter(ku: str) -> str:
-                if WARM_CACHE.get_warmed(ku, evict_large=False):
-                    kt = WARM_CACHE.register_token(ku, source_key=source_key, ttl_sec=900.0)
-                    return f"{base}/proxy/key/{kt}/enc.key"
-                return ku
+            if use_lan_accel:
+                key_index_map: Dict[str, int] = {}
 
-            final_res = filter_playlist(
-                raw_text,
-                media_url,
-                source_key=source_key,
-                enable_filter=enable_ad,
-                key_url_rewriter=_key_rewriter if use_warm_seg else None,
-            )
-            out_text = final_res.text
-            warm_hits = 0
-            if use_warm_seg:
-                replacements = []
-                if final_res.first_segment and final_res.first_segment.url:
-                    u0 = final_res.first_segment.url
-                    if WARM_CACHE.get_warmed(u0, evict_large=False) or WARM_CACHE.get_shared(u0):
-                        t0 = WARM_CACHE.register_token(u0, source_key=source_key, ttl_sec=900.0)
-                        replacements.append((u0, f"{base}/proxy/seg/{t0}/0.ts"))
-                if final_res.second_segment_url:
-                    u1 = final_res.second_segment_url
-                    if WARM_CACHE.get_warmed(u1, evict_large=False):
-                        t1 = WARM_CACHE.register_token(u1, source_key=source_key, ttl_sec=900.0)
-                        replacements.append((u1, f"{base}/proxy/seg/{t1}/1.ts"))
-                if final_res.third_segment_url:
-                    u2 = final_res.third_segment_url
-                    if WARM_CACHE.get_warmed(u2, evict_large=False):
-                        t2 = WARM_CACHE.register_token(u2, source_key=source_key, ttl_sec=900.0)
-                        replacements.append((u2, f"{base}/proxy/seg/{t2}/2.ts"))
-                for old_u, new_u in replacements:
-                    out_text = out_text.replace(old_u, new_u, 1)
-                    warm_hits += 1
+                def _lan_key_rewriter(ku: str) -> str:
+                    if ku not in key_index_map:
+                        key_index_map[ku] = len(key_index_map)
+                    return f"{base}/proxy/k/{token}/{key_index_map[ku]:03d}.key"
 
-            if final_res.removed_segments > 0:
-                ctx.store.add_ads_removed(source_key, final_res.removed_segments)
+                def _lan_seg_rewriter(idx: int, _u: str) -> str:
+                    return f"{base}/proxy/s/{token}/{idx:05d}.ts"
 
-            ctx.store.add_log(
-                "proxy",
-                source_key or "播放代理",
-                "ready_1080p",
-                f"下发 M3U8 成功（总分片 {final_res.total_segments}，去广 {final_res.removed_segments}，内存预热命中 {warm_hits} 片）",
-                ads_removed=final_res.removed_segments,
-            )
+                final_res = filter_playlist(
+                    raw_text,
+                    media_url,
+                    source_key=source_key,
+                    enable_filter=enable_ad,
+                    key_url_rewriter=_lan_key_rewriter,
+                    seg_url_rewriter=_lan_seg_rewriter,
+                )
+                out_text = final_res.text
+                ordered_keys = [k for k, _ in sorted(key_index_map.items(), key=lambda kv: kv[1])]
+                src_obj = ctx.store.get_source(source_key) if source_key else None
+                src_hdrs = src_obj.get("headers") if src_obj else {}
+                ctx.lan_accel.register_stream(
+                    stream_id=token,
+                    seg_urls=final_res.seg_urls,
+                    key_urls=ordered_keys,
+                    source_key=source_key,
+                    headers=src_hdrs,
+                    enable_full_cache=enable_full_disk,
+                )
+                if final_res.removed_segments > 0:
+                    ctx.store.add_ads_removed(source_key, final_res.removed_segments)
+                ctx.store.add_log(
+                    "proxy",
+                    source_key or "内网加速",
+                    "ready_1080p",
+                    f"内网全分片加速接管（总 {final_res.total_segments} 片，去广 {final_res.removed_segments}，滑窗+紫盘缓存={'开' if enable_full_disk else '关'}）",
+                    ads_removed=final_res.removed_segments,
+                )
+            else:
+                def _key_rewriter(ku: str) -> str:
+                    if WARM_CACHE.get_warmed(ku, evict_large=False):
+                        kt = WARM_CACHE.register_token(ku, source_key=source_key, ttl_sec=900.0)
+                        return f"{base}/proxy/key/{kt}/enc.key"
+                    return ku
+
+                final_res = filter_playlist(
+                    raw_text,
+                    media_url,
+                    source_key=source_key,
+                    enable_filter=enable_ad,
+                    key_url_rewriter=_key_rewriter if use_warm_seg else None,
+                )
+                out_text = final_res.text
+                if final_res.removed_segments > 0:
+                    ctx.store.add_ads_removed(source_key, final_res.removed_segments)
+                ctx.store.add_log(
+                    "proxy",
+                    source_key or "外网去广",
+                    "ready_1080p",
+                    f"外网去广清单下发（总 {final_res.total_segments} 片，去广 {final_res.removed_segments}，分片直连CDN）",
+                    ads_removed=final_res.removed_segments,
+                )
 
             # Silent background pre-warm of Next Episode (episode N+1) for instant binge-watching!
             nxt = WARM_CACHE.get_next_episode(token)
@@ -565,6 +622,129 @@ def make_handler(ctx: AppContext):
                     ).start()
 
             self._send_bytes(out_text.encode("utf-8"), "application/vnd.apple.mpegurl; charset=utf-8")
+
+        def _handle_lan_key(self, token: str, key_idx: int) -> None:
+            data = ctx.lan_accel.fetch_or_get_key(token, key_idx)
+            if not data:
+                self._send_json({"error": "key unavailable"}, status=502)
+                return
+            self._send_bytes(data, "application/octet-stream")
+
+        def _handle_lan_seg(self, token: str, idx: int) -> None:
+            enable_full = bool(ctx.store.get_settings().get("enable_full_disk_cache", True))
+            kind, payload = ctx.lan_accel.open_for_player(token, idx, enable_full_cache=enable_full)
+            if kind == "none":
+                self._send_json({"error": "segment not found"}, status=404)
+                return
+            try:
+                if kind == "bytes":
+                    ct, data = payload  # type: ignore
+                    self._send_bytes_with_range(data, ct)
+                    return
+                if kind == "file":
+                    self._send_file_with_range(str(payload), "video/mp2t")
+                    return
+                if kind == "stream":
+                    shared = payload  # type: ignore
+                    self.send_response(200)
+                    self.send_header("Content-Type", shared.content_type or "video/mp2t")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    for chunk in shared.iter_chunks():
+                        self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                        self.wfile.write(chunk)
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # Player closed connection early (seek/switch episode) - safely ignore!
+                pass
+
+        def _parse_range_header(self, total_len: int) -> Optional[Tuple[int, int]]:
+            rng = (self.headers.get("Range") or "").strip()
+            if not rng.lower().startswith("bytes="):
+                return None
+            spec = rng[6:].split(",", 1)[0].strip()
+            if "-" not in spec:
+                return None
+            s_part, e_part = spec.split("-", 1)
+            try:
+                if s_part == "":
+                    suffix = int(e_part)
+                    start = max(0, total_len - suffix)
+                    end = total_len - 1
+                else:
+                    start = int(s_part)
+                    end = int(e_part) if e_part else (total_len - 1)
+                if start < 0 or start >= total_len:
+                    return None
+                end = min(end, total_len - 1)
+                if end < start:
+                    return None
+                return start, end
+            except Exception:
+                return None
+
+        def _send_bytes_with_range(self, data: bytes, content_type: str) -> None:
+            total = len(data)
+            r = self._parse_range_header(total)
+            if r is not None:
+                start, end = r
+                part = data[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(len(part)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(part)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(total))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(data)
+
+        def _send_file_with_range(self, path: str, content_type: str) -> None:
+            total = os.path.getsize(path)
+            r = self._parse_range_header(total)
+            if r is not None:
+                start, end = r
+                length = end - start + 1
+                self.send_response(206)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(length))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                with open(path, "rb") as f:
+                    f.seek(start)
+                    rem = length
+                    while rem > 0:
+                        chunk = f.read(min(65536, rem))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        rem -= len(chunk)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(total))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                with open(path, "rb") as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
 
         def _handle_proxy_key(self, token: str) -> None:
             resolved = WARM_CACHE.resolve_token(token)

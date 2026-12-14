@@ -188,6 +188,14 @@
           <input type="checkbox" id="optWarm" onchange="saveSettings()" />
         </label>
         <label class="toggle-item">
+          <div><b>内网全分片滑窗加速 (v2.0)</b><small>电视直连NAS，3线程并发预读+长连接池（外网自动分流直连）</small></div>
+          <input type="checkbox" id="optLanAccel" onchange="saveSettings()" />
+        </label>
+        <label class="toggle-item">
+          <div><b>/vol2 紫盘全片LRU缓存</b><small>边看边全速落盘，60秒停播自动刹车，往回拖0ms</small></div>
+          <input type="checkbox" id="optFullDisk" onchange="saveSettings()" />
+        </label>
+        <label class="toggle-item">
           <div><b>首页豆瓣热播海报墙</b><small>热门电影/剧集/综艺/动漫高清海报墙，点击直达极速源</small></div>
           <input type="checkbox" id="optDouban" onchange="saveSettings()" />
         </label>
@@ -198,8 +206,11 @@
         <span style="font-size:12px;color:var(--muted)">个源 · 最低带宽(KB/s)</span>
         <input type="number" id="inMinSpeed" min="0" step="100" style="width:96px" />
         <span style="font-size:12px;color:var(--muted)">· 最大拖条延迟(ms)</span>
-        <input type="number" id="inMaxSeek" min="0" step="100" style="width:96px" />
-        <button class="primary" onclick="saveSettings()">保存严选门槛</button>
+        <input type="number" id="inMaxSeek" min="0" step="100" style="width:86px" />
+        <span style="font-size:12px;color:var(--muted)">· 紫盘缓存上限(GB)</span>
+        <input type="number" id="inCacheGb" min="1" max="100" style="width:72px" />
+        <button class="primary" onclick="saveSettings()">保存策略</button>
+        <button class="danger" onclick="clearDiskCache()">清空磁盘缓存</button>
       </div>
       <div class="row-form" style="margin-bottom:0">
         <input type="text" id="inPublicBase" placeholder="可选：外网固定域名（留空则自动适配内网IP与CF Tunnel域名）" style="flex:1;min-width:240px" />
@@ -368,6 +379,8 @@
       document.getElementById('optAdFilter').checked = !!d.settings.enable_ad_filter;
       document.getElementById('optProxy').checked = !!d.settings.enable_m3u8_proxy;
       document.getElementById('optWarm').checked = !!d.settings.enable_warm_first_seg;
+      document.getElementById('optLanAccel').checked = d.settings.enable_lan_accelerator !== false;
+      document.getElementById('optFullDisk').checked = d.settings.enable_full_disk_cache !== false;
       document.getElementById('optDouban').checked = d.settings.enable_douban_home !== false;
       const pubEl = document.getElementById('inPublicBase');
       if (document.activeElement !== pubEl) pubEl.value = d.settings.public_base_url || '';
@@ -379,14 +392,20 @@
       if (document.activeElement !== spdEl) spdEl.value = d.settings.min_speed_kbps ?? 0;
       const seekEl = document.getElementById('inMaxSeek');
       if (document.activeElement !== seekEl) seekEl.value = d.settings.max_seek_ms ?? 0;
+      const gbEl = document.getElementById('inCacheGb');
+      if (document.activeElement !== gbEl) gbEl.value = d.settings.disk_cache_gb ?? 10;
 
+      const dc = d.stats.disk_cache || {};
+      const dcMb = ((dc.used_bytes || 0) / 1024 / 1024).toFixed(1);
+      const dcMaxGb = ((dc.max_bytes || 0) / 1024 / 1024 / 1024).toFixed(0);
+      const cacheInfo = `紫盘缓存 ${dcMb}MB/${dcMaxGb}GB (${dc.cached_segments || 0}片 · 命中率${dc.hit_rate_pct || 0}%)`;
       const scanEl = document.getElementById('scanBadge');
       if (d.scanning) {
         scanEl.textContent = '🔄 ' + (d.discover_message || '正在后台并发筛选测速中...');
       } else if (d.discover_message) {
-        scanEl.textContent = d.discover_message + ` · 内存缓存 ${(d.stats.cache.warmed_bytes/1024).toFixed(0)} KB`;
+        scanEl.textContent = d.discover_message + ' · ' + cacheInfo;
       } else {
-        scanEl.textContent = `内存预热缓存 ${(d.stats.cache.warmed_bytes/1024).toFixed(0)} KB`;
+        scanEl.textContent = cacheInfo;
       }
       document.getElementById('btnScan').disabled = !!d.scanning;
       document.getElementById('btnInit100').disabled = !!d.scanning;
@@ -456,12 +475,15 @@
           enable_ad_filter: document.getElementById('optAdFilter').checked,
           enable_m3u8_proxy: document.getElementById('optProxy').checked,
           enable_warm_first_seg: document.getElementById('optWarm').checked,
+          enable_lan_accelerator: document.getElementById('optLanAccel').checked,
+          enable_full_disk_cache: document.getElementById('optFullDisk').checked,
           enable_douban_home: document.getElementById('optDouban').checked,
           public_base_url: document.getElementById('inPublicBase').value.trim(),
           access_token: document.getElementById('inAccessToken').value.trim(),
           top_fast_limit: Math.max(1, parseInt(document.getElementById('inTopLimit').value || '8', 10)),
           min_speed_kbps: Math.max(0, parseInt(document.getElementById('inMinSpeed').value || '0', 10)),
           max_seek_ms: Math.max(0, parseInt(document.getElementById('inMaxSeek').value || '0', 10)),
+          disk_cache_gb: Math.max(1, parseInt(document.getElementById('inCacheGb').value || '10', 10)),
         })
       });
       const newTok = document.getElementById('inAccessToken').value.trim();
@@ -546,6 +568,12 @@
     async function clearLogs() {
       await api('/api/logs', { method: 'DELETE' });
       toast('日志已清空');
+      loadDashboard();
+    }
+
+    async function clearDiskCache() {
+      const r = await api('/api/cache/clear', { method: 'POST', body: '{}' });
+      toast(`已清空磁盘缓存（${r.removed_streams || 0} 部影片）`);
       loadDashboard();
     }
 

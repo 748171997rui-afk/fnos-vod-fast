@@ -23,6 +23,7 @@ sys.path.insert(0, SERVER_DIR)
 
 from db import Store  # noqa: E402
 from discoverer import extract_candidate_urls_from_zoo_html, extract_cms_sources_from_config  # noqa: E402
+from disk_cache import DiskLRUCache  # noqa: E402
 from hls_filter import filter_playlist  # noqa: E402
 from server import AppContext, make_handler  # noqa: E402
 from sps_parser import parse_h264_sps, parse_segment_quality, parse_ts  # noqa: E402
@@ -226,12 +227,21 @@ class TestVodFast(unittest.TestCase):
 
                 with urlopen(f"{base}/proxy/m3u8/{tok}/index.m3u8", timeout=3) as r:
                     proxied_m3u8 = r.read().decode("utf-8")
-                    self.assertIn("/proxy/seg/", proxied_m3u8)
-                    self.assertIn("/0.ts", proxied_m3u8)
-                    self.assertIn("https://cdn.test/seg1.ts", proxied_m3u8)
-                    seg_line = [ln for ln in proxied_m3u8.splitlines() if "/proxy/seg/" in ln][0]
+                    # LAN client gets v2.0.0 full-segment /proxy/s/<tok>/00000.ts URLs!
+                    self.assertIn(f"/proxy/s/{tok}/00000.ts", proxied_m3u8)
+                    self.assertIn(f"/proxy/s/{tok}/00001.ts", proxied_m3u8)
+                    seg_line = [ln for ln in proxied_m3u8.splitlines() if "/proxy/s/" in ln][0]
                 with urlopen(seg_line, timeout=3) as r:
                     self.assertEqual(r.read(), b"WARM_TS_BYTES")
+                # Verify HTTP 206 Partial Content Range support on cached segment!
+                with urlopen(Request(seg_line, headers={"Range": "bytes=0-3"}), timeout=3) as r:
+                    self.assertEqual(r.status, 206)
+                    self.assertEqual(r.read(), b"WARM")
+                # Verify external Cloudflare Tunnel request keeps direct CDN .ts URLs!
+                with urlopen(Request(f"{base}/proxy/m3u8/{tok}/index.m3u8", headers={"CF-RAY": "test123"}), timeout=3) as r:
+                    ext_m3u8 = r.read().decode("utf-8")
+                    self.assertIn("https://cdn.test/seg0.ts", ext_m3u8)
+                    self.assertNotIn("/proxy/s/", ext_m3u8)
                 # 3. HEAD request & logs API
                 with urlopen(Request(f"{base}/proxy/m3u8/{tok}/index.m3u8", method="HEAD"), timeout=3) as r:
                     self.assertEqual(r.status, 200)
@@ -241,6 +251,20 @@ class TestVodFast(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_disk_lru_cache_atomic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dc = DiskLRUCache(tmp, max_bytes=1024 * 1024)
+            p = dc.seg_path("st1", 0)
+            self.assertTrue(dc.put_bytes_atomic(p, "st1", b"TS_PAYLOAD_12345"))
+            self.assertTrue(dc.has_seg("st1", 0))
+            self.assertEqual(dc.get_seg_path("st1", 0), p)
+            st = dc.stats()
+            self.assertEqual(st["cached_streams"], 1)
+            self.assertEqual(st["cached_segments"], 1)
+            self.assertGreater(st["used_bytes"], 0)
+            dc.clear_all()
+            self.assertEqual(dc.stats()["cached_segments"], 0)
 
 
 if __name__ == "__main__":

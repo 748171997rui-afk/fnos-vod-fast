@@ -137,6 +137,8 @@ class FilterResult:
     third_segment_url: str = ""
     mid_segment_url: str = ""
     avg_seg_sec: float = 0.0
+    seg_urls: List[str] = field(default_factory=list)
+    key_urls: List[str] = field(default_factory=list)
 
 
 def is_master_playlist(text: str) -> bool:
@@ -235,6 +237,7 @@ def filter_playlist(
     second_seg_override_url: Optional[str] = None,
     third_seg_override_url: Optional[str] = None,
     key_url_rewriter=None,
+    seg_url_rewriter=None,
 ) -> FilterResult:
     """Parse, optionally filter ads, and rewrite HLS media playlist."""
     raw_lines = [ln.strip() for ln in text.lstrip("\ufeff").splitlines() if ln.strip()]
@@ -408,28 +411,35 @@ def filter_playlist(
 
     last_key_line = ""
     prev_kept_index = -1
+    kept_urls: List[str] = []
+    seen_keys: List[str] = []
     for i, s in enumerate(kept):
         need_disc = s.discontinuity_before or (prev_kept_index >= 0 and s.index != prev_kept_index + 1)
         if i > 0 and need_disc:
             out.append("#EXT-X-DISCONTINUITY")
 
-        # If segments were dropped before this one, inject explicit IV for implicit-IV AES-128
         needs_explicit_iv = modified and s.key.is_aes128 and not s.key.iv_hex
         key_obj = s.key
-        if key_url_rewriter and key_obj.is_aes128 and key_obj.uri_resolved:
-            key_obj = KeyState(
-                key_obj.method,
-                key_url_rewriter(key_obj.uri_resolved),
-                key_obj.iv_hex,
-                key_obj.raw_line,
-            )
+        if key_obj.is_aes128 and key_obj.uri_resolved:
+            if key_obj.uri_resolved not in seen_keys:
+                seen_keys.append(key_obj.uri_resolved)
+            if key_url_rewriter:
+                key_obj = KeyState(
+                    key_obj.method,
+                    key_url_rewriter(key_obj.uri_resolved),
+                    key_obj.iv_hex,
+                    key_obj.raw_line,
+                )
         key_line = _build_key_line(key_obj, s.seq_num, needs_explicit_iv)
         if key_line and (key_line != last_key_line or needs_explicit_iv):
             out.append(key_line)
             last_key_line = key_line
 
         out.append(s.extinf_line)
-        if i == 0 and first_seg_override_url:
+        kept_urls.append(s.url)
+        if seg_url_rewriter is not None:
+            out.append(seg_url_rewriter(i, s.url))
+        elif i == 0 and first_seg_override_url:
             out.append(first_seg_override_url)
         elif i == 1 and second_seg_override_url:
             out.append(second_seg_override_url)
@@ -460,4 +470,6 @@ def filter_playlist(
         third_segment_url=third_url,
         mid_segment_url=mid_url,
         avg_seg_sec=avg_seg,
+        seg_urls=kept_urls,
+        key_urls=seen_keys,
     )
