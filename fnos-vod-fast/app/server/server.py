@@ -31,6 +31,7 @@ class AppContext:
         settings = self.store.get_settings()
         self.lan_accel = LanStreamAccelerator(data_dir, max_disk_gb=float(settings.get("disk_cache_gb", 10) or 10))
         self.lan_accel.set_next_ep_resolver(self._resolve_next_ep_for_disk)
+        self.aggregator.set_lan_accel(self.lan_accel)
         self.www_dir = www_dir
         self.aggregator.start_scheduler()
 
@@ -398,6 +399,17 @@ def make_handler(ctx: AppContext):
                 self._send_json({"ok": True, "removed_streams": removed})
                 return
 
+            if path == "/api/cache/prewarm-movies":
+                max_m = body.get("max_movies")
+                max_s = int(body.get("max_segments", 1200) or 1200)
+                threading.Thread(
+                    target=ctx.aggregator.prewarm_douban_movies_to_disk,
+                    kwargs={"max_movies": max_m, "max_segments_per_movie": max_s},
+                    daemon=True,
+                ).start()
+                self._send_json({"ok": True, "started": True})
+                return
+
             if path == "/api/probe":
                 url = (body.get("url") or "").strip()
                 settings = ctx.store.get_settings()
@@ -543,25 +555,49 @@ def make_handler(ctx: AppContext):
             timeout = float(settings.get("probe_timeout_sec", 3.5))
             base = (settings.get("public_base_url") or self._base_url()).rstrip("/")
 
-            warmed = WARM_CACHE.get_warmed(url, evict_large=False)
-            if warmed:
-                media_url = warmed.final_url or url
-                raw_text = warmed.data.decode("utf-8", errors="ignore")
-            else:
-                fetched = http_fetch_bytes(url, max_bytes=512 * 1024, timeout=4.5)
+            def _fetch_m3u8(cand_url: str, cand_src: str) -> Optional[Tuple[str, str]]:
+                warmed_entry = WARM_CACHE.get_warmed(cand_url, evict_large=False)
+                if warmed_entry:
+                    txt = warmed_entry.data.decode("utf-8", errors="ignore").lstrip("\ufeff")
+                    if "#EXTM3U" in txt and "#EXTINF" in txt:
+                        return warmed_entry.final_url or cand_url, txt
+                src_o = ctx.store.get_source(cand_src) if cand_src else None
+                hdrs = src_o.get("headers") if src_o else None
+                fetched = http_fetch_bytes(cand_url, headers=hdrs, max_bytes=512 * 1024, timeout=4.5)
                 if not fetched:
-                    ctx.store.add_log("proxy", source_key or "播放代理", "failed", f"上游 M3U8 拉取失败: {url[:100]}")
-                    self._send_json({"error": "upstream m3u8 failed"}, status=502)
-                    return
-                media_url, _, raw_bytes = fetched
-                raw_text = raw_bytes.decode("utf-8", errors="ignore").lstrip("\ufeff")
-                if is_master_playlist(raw_text):
-                    sub_url = select_best_variant(raw_text, media_url, prefer_1080p=True)
-                    if sub_url:
-                        sub = http_fetch_bytes(sub_url, max_bytes=512 * 1024, timeout=4.5)
+                    return None
+                m_url, _, raw_b = fetched
+                txt = raw_b.decode("utf-8", errors="ignore").lstrip("\ufeff")
+                if is_master_playlist(txt):
+                    sub_u = select_best_variant(txt, m_url, prefer_1080p=True)
+                    if sub_u:
+                        sub = http_fetch_bytes(sub_u, headers=hdrs, max_bytes=512 * 1024, timeout=4.5)
                         if sub:
-                            media_url, _, raw_bytes = sub
-                            raw_text = raw_bytes.decode("utf-8", errors="ignore").lstrip("\ufeff")
+                            m_url, _, raw_b = sub
+                            txt = raw_b.decode("utf-8", errors="ignore").lstrip("\ufeff")
+                if "#EXTM3U" not in txt or "#EXTINF" not in txt:
+                    return None
+                return m_url, txt
+
+            got = _fetch_m3u8(url, source_key)
+            if not got:
+                backups = WARM_CACHE.get_backup_urls(token)
+                for b_url, b_src in backups:
+                    got = _fetch_m3u8(b_url, b_src)
+                    if got:
+                        ctx.store.add_log(
+                            "proxy",
+                            b_src or source_key or "无感切源",
+                            "ready_1080p",
+                            f"主源 ({source_key or 'primary'}) 拉取失败，已无感无缝切换至备选极速源 ({b_src or 'backup'})",
+                        )
+                        source_key = b_src or source_key
+                        break
+            if not got:
+                ctx.store.add_log("proxy", source_key or "播放代理", "failed", f"上游 M3U8 及备选线路均拉取失败: {url[:100]}")
+                self._send_json({"error": "upstream m3u8 failed"}, status=502)
+                return
+            media_url, raw_text = got
 
             # LAN Full-Segment Sliding-Window Accelerator (v2.0.0) vs External Lightweight M3U8-Only Proxy
             is_ext = self._is_external_request()

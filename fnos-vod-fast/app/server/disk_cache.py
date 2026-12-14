@@ -601,6 +601,60 @@ class LanStreamAccelerator:
             with self._lock:
                 self._p2_queued.discard(sess.stream_id)
 
+    def cache_full_stream_idle(
+        self,
+        stream_id: str,
+        seg_urls: List[str],
+        key_urls: List[str],
+        source_key: str,
+        headers: Optional[Dict[str, str]] = None,
+        stop_event: Optional[threading.Event] = None,
+        max_segments: int = 1200,
+    ) -> Tuple[int, int]:
+        """Idle-time (e.g. 03:00 AM) sequential full-movie pre-download into /vol2 disk LRU cache.
+        Yields immediately whenever an active player (P0) is streaming.
+        Returns (downloaded_now, total_target_segments).
+        """
+        if not stream_id or not seg_urls:
+            return 0, 0
+        target_n = min(len(seg_urls), max(1, int(max_segments)))
+        sess = StreamSession(
+            stream_id=stream_id,
+            source_key=source_key,
+            seg_urls=list(seg_urls),
+            key_urls=list(key_urls),
+            headers=dict(headers or {}),
+            last_client_ts=time.time(),
+        )
+        with self._lock:
+            self._sessions.setdefault(stream_id, sess)
+
+        # Pre-fetch AES-128 keys onto disk first
+        for k_idx in range(len(key_urls)):
+            if stop_event and stop_event.is_set():
+                return 0, target_n
+            self.fetch_or_get_key(stream_id, k_idx)
+
+        downloaded = 0
+        evict_counter = 0
+        for idx in range(target_n):
+            if stop_event and stop_event.is_set():
+                break
+            while self._p0_active > 0:
+                if stop_event and stop_event.is_set():
+                    break
+                time.sleep(0.2)
+            if self.disk.has_seg(stream_id, idx):
+                continue
+            ok = self._prefetch_one(sess, idx, True)
+            if ok:
+                downloaded += 1
+                evict_counter += 1
+                if evict_counter % 20 == 0:
+                    self.disk.evict_if_needed(active_stream_id=stream_id)
+        self.disk.evict_if_needed(active_stream_id=stream_id)
+        return downloaded, target_n
+
     def _prefetch_one(self, sess: StreamSession, idx: int, is_p2: bool) -> bool:
         if idx < 0 or idx >= len(sess.seg_urls):
             return False

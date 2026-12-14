@@ -117,6 +117,30 @@ class WarmMediaCache:
         # Token registry prevents open-proxy SSRF: only URLs registered by our aggregator/filter can be proxied
         self._tokens: "OrderedDict[str, Tuple[str, str, float]]" = OrderedDict()  # token -> (url, source_key, expire_at)
         self._next_ep: "OrderedDict[str, Tuple[str, str, str]]" = OrderedDict()  # token -> (next_ep_url, source_key, next_token)
+        self._backups: "OrderedDict[str, List[Tuple[str, str]]]" = OrderedDict()  # token -> [(backup_url, source_key), ...]
+
+    def set_backup_urls(self, token: str, backups: List[Tuple[str, str]]) -> None:
+        if not token or not backups:
+            return
+        dedup: List[Tuple[str, str]] = []
+        seen = set()
+        for bu, bsrc in backups:
+            if bu and bu not in seen:
+                seen.add(bu)
+                dedup.append((bu, bsrc or ""))
+            if len(dedup) >= 3:
+                break
+        if not dedup:
+            return
+        with self._lock:
+            self._backups[token] = dedup
+            self._backups.move_to_end(token)
+            while len(self._backups) > 2048:
+                self._backups.popitem(last=False)
+
+    def get_backup_urls(self, token: str) -> List[Tuple[str, str]]:
+        with self._lock:
+            return list(self._backups.get(token) or [])
 
     def set_next_episode(self, token: str, next_url: str, source_key: str = "", next_token: str = "") -> None:
         if not token or not next_url:

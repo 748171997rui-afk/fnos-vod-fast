@@ -266,6 +266,59 @@ class TestVodFast(unittest.TestCase):
             dc.clear_all()
             self.assertEqual(dc.stats()["cached_segments"], 0)
 
+    def test_m3u8_server_side_failover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            www_dir = os.path.join(os.path.dirname(SERVER_DIR), "www")
+            ctx = AppContext(tmp, www_dir)
+            ctx.aggregator.stop_scheduler()
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(ctx))
+            httpd.ctx = ctx  # type: ignore
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                dead_primary = "http://127.0.0.1:1/dead_primary.m3u8"
+                backup_m3u8_url = "https://backup.cdn.test/index.m3u8"
+                backup_seg0_url = "https://backup.cdn.test/bseg0.ts"
+                backup_playlist = (
+                    "#EXTM3U\n#EXT-X-VERSION:3\n"
+                    "#EXTINF:4.0,\nbseg0.ts\n"
+                    "#EXT-X-ENDLIST\n"
+                ).encode("utf-8")
+                WARM_CACHE.put_warmed(backup_m3u8_url, "application/vnd.apple.mpegurl", backup_playlist, keep_on_read=True)
+                WARM_CACHE.put_warmed(backup_seg0_url, "video/mp2t", b"BACKUP_OK_BYTES", keep_on_read=False)
+
+                tok = WARM_CACHE.register_token(dead_primary, source_key="dead_src")
+                WARM_CACHE.set_backup_urls(tok, [(backup_m3u8_url, "backup_src")])
+
+                # Primary fails -> server transparently fails over to backup_src without 502!
+                with urlopen(f"{base}/proxy/m3u8/{tok}/index.m3u8", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    body = r.read().decode("utf-8")
+                    self.assertIn(f"/proxy/s/{tok}/00000.ts", body)
+                    seg_line = [ln for ln in body.splitlines() if "/proxy/s/" in ln][0]
+                with urlopen(seg_line, timeout=3) as r:
+                    self.assertEqual(r.read(), b"BACKUP_OK_BYTES")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_nightly_idle_disk_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            from disk_cache import LanStreamAccelerator
+            accel = LanStreamAccelerator(tmp, max_disk_gb=1.0)
+            u0 = "https://nightly.test/s0.ts"
+            u1 = "https://nightly.test/s1.ts"
+            WARM_CACHE.put_warmed(u0, "video/mp2t", b"NIGHTLY_SEG_0", keep_on_read=True)
+            WARM_CACHE.put_warmed(u1, "video/mp2t", b"NIGHTLY_SEG_1", keep_on_read=True)
+            dl1, total1 = accel.cache_full_stream_idle("tok_nightly", [u0, u1], [], "aqyzy")
+            self.assertEqual((dl1, total1), (2, 2))
+            self.assertEqual(accel.disk.stats()["cached_segments"], 2)
+            # Second run skips already-cached segments
+            dl2, total2 = accel.cache_full_stream_idle("tok_nightly", [u0, u1], [], "aqyzy")
+            self.assertEqual((dl2, total2), (0, 2))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

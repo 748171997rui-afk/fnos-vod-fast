@@ -196,6 +196,10 @@
           <input type="checkbox" id="optFullDisk" onchange="saveSettings()" />
         </label>
         <label class="toggle-item">
+          <div><b>凌晨3点预存豆瓣热片至紫盘 (v2.2)</b><small>空闲时段自动全片预存豆瓣前2部热门电影，点开0.01秒任意拖</small></div>
+          <input type="checkbox" id="optNightlyCache" onchange="saveSettings()" />
+        </label>
+        <label class="toggle-item">
           <div><b>首页豆瓣热播海报墙</b><small>热门电影/剧集/综艺/动漫高清海报墙，点击直达极速源</small></div>
           <input type="checkbox" id="optDouban" onchange="saveSettings()" />
         </label>
@@ -210,6 +214,7 @@
         <span style="font-size:12px;color:var(--muted)">· 紫盘缓存上限(GB)</span>
         <input type="number" id="inCacheGb" min="1" max="100" style="width:72px" />
         <button class="primary" onclick="saveSettings()">保存策略</button>
+        <button class="secondary" onclick="triggerNightlyCache()">🌙 立即预存热片</button>
         <button class="danger" onclick="clearDiskCache()">清空磁盘缓存</button>
       </div>
       <div class="row-form" style="margin-bottom:0">
@@ -381,6 +386,7 @@
       document.getElementById('optWarm').checked = !!d.settings.enable_warm_first_seg;
       document.getElementById('optLanAccel').checked = d.settings.enable_lan_accelerator !== false;
       document.getElementById('optFullDisk').checked = d.settings.enable_full_disk_cache !== false;
+      document.getElementById('optNightlyCache').checked = d.settings.enable_nightly_movie_cache !== false;
       document.getElementById('optDouban').checked = d.settings.enable_douban_home !== false;
       const pubEl = document.getElementById('inPublicBase');
       if (document.activeElement !== pubEl) pubEl.value = d.settings.public_base_url || '';
@@ -477,6 +483,7 @@
           enable_warm_first_seg: document.getElementById('optWarm').checked,
           enable_lan_accelerator: document.getElementById('optLanAccel').checked,
           enable_full_disk_cache: document.getElementById('optFullDisk').checked,
+          enable_nightly_movie_cache: document.getElementById('optNightlyCache').checked,
           enable_douban_home: document.getElementById('optDouban').checked,
           public_base_url: document.getElementById('inPublicBase').value.trim(),
           access_token: document.getElementById('inAccessToken').value.trim(),
@@ -575,6 +582,12 @@
       const r = await api('/api/cache/clear', { method: 'POST', body: '{}' });
       toast(`已清空磁盘缓存（${r.removed_streams || 0} 部影片）`);
       loadDashboard();
+    }
+
+    async function triggerNightlyCache() {
+      await api('/api/cache/prewarm-movies', { method: 'POST', body: '{}' });
+      toast('已启动后台豆瓣热片全片预存任务，请查看下方实时日志');
+      setTimeout(loadDashboard, 1200);
     }
 
     async function runProbeLab() {

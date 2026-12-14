@@ -31,6 +31,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "enable_warm_first_seg": True, # Pre-warm first .ts segment into NAS RAM for instant playback
     "enable_lan_accelerator": True,# v2.0 LAN full-segment sliding-window prefetch + Keep-Alive proxy
     "enable_full_disk_cache": True,# v2.0 Background full-episode + next-episode disk LRU cache (/vol2)
+    "enable_nightly_movie_cache": True, # v2.2 Nightly 03:00 AM full-movie pre-download of Douban Top hot movies into /vol2
+    "nightly_movie_count": 2,      # v2.2 Number of Douban Top hot movies to pre-cache at 03:00 AM
     "disk_cache_gb": 10,           # v2.0 Disk LRU cache cap in GB
     "enable_douban_home": True,    # Use Douban hot movie/TV wall on home page
     "target_1080p_count": 100,     # Initial deduplicated source pool target (100 sources)

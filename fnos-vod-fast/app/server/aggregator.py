@@ -31,7 +31,8 @@ from urllib.request import Request, urlopen
 from db import PRESET_SOURCES, Store
 from discoverer import discover_from_github_recent, discover_from_zoo
 from douban import douban_classes, fetch_douban_page
-from stream_probe import DEFAULT_UA, ProbeResult, is_direct_stream_url, is_hls_url, probe_url
+from hls_filter import filter_playlist, is_master_playlist, select_best_variant
+from stream_probe import DEFAULT_UA, ProbeResult, http_fetch_bytes, is_direct_stream_url, is_hls_url, probe_url
 from warm_cache import WARM_CACHE
 
 
@@ -132,6 +133,12 @@ class VodAggregator:
         self._stop_event = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
         self._prewarm_thread: Optional[threading.Thread] = None
+        self._lan_accel = None
+        self._nightly_lock = threading.Lock()
+        self._nightly_running = False
+
+    def set_lan_accel(self, lan_accel) -> None:
+        self._lan_accel = lan_accel
 
     @property
     def is_scanning(self) -> bool:
@@ -253,8 +260,129 @@ class VodAggregator:
     def stop_scheduler(self) -> None:
         self._stop_event.set()
 
+    def prewarm_douban_movies_to_disk(
+        self, max_movies: Optional[int] = None, max_segments_per_movie: int = 1200
+    ) -> Dict[str, Any]:
+        """Idle-hour (03:00 AM or manual) full-movie pre-download of Douban hot movies into /vol2 disk cache."""
+        if self._lan_accel is None:
+            return {"ok": False, "reason": "lan_accel_unavailable", "movies": []}
+        if not self._nightly_lock.acquire(blocking=False):
+            return {"ok": False, "reason": "already_running", "movies": []}
+        self._nightly_running = True
+        results: List[Dict[str, Any]] = []
+        try:
+            settings = self.store.get_settings()
+            if not settings.get("enable_full_disk_cache", True):
+                return {"ok": False, "reason": "disk_cache_disabled", "movies": []}
+            enable_ad = bool(settings.get("enable_ad_filter", True))
+            count = max(1, min(5, int(max_movies if max_movies is not None else (settings.get("nightly_movie_count", 2) or 2))))
+            top_limit = max(1, int(settings.get("top_fast_limit", 8) or 8))
+            sources = self._healthy_sources("")[: min(6, top_limit)]
+            if not sources:
+                self.store.add_log("prewarm", "凌晨电影预存", "failed", "无可用极速源，跳过热片预存")
+                return {"ok": False, "reason": "no_sources", "movies": []}
+
+            movies = fetch_douban_page("db_hot_movie", pg=1, page_size=10, timeout=6.0)
+            if not movies:
+                movies = fetch_douban_page("", pg=1, page_size=10, timeout=6.0)
+            if not movies:
+                self.store.add_log("prewarm", "凌晨电影预存", "failed", "豆瓣热门电影列表拉取失败")
+                return {"ok": False, "reason": "no_douban_movies", "movies": []}
+
+            self.store.add_log("prewarm", "凌晨电影预存", "info", f"开始将豆瓣热门前 {count} 部电影全片预存至 /vol2 紫盘...")
+            cached_cnt = 0
+            for it in movies:
+                if cached_cnt >= count or self._stop_event.is_set():
+                    break
+                title = (it.get("title") or "").strip()
+                if not title:
+                    continue
+                norm_t = re.sub(r"\W+", "", title.lower())
+                pre = self._douban_candidates_cache.get(norm_t)
+                if pre and pre[0] > time.time():
+                    cands = list(pre[1])
+                else:
+                    cands = self._search_candidates_by_title(title, norm_t, sources, timeout=3.0)
+                    if cands:
+                        self._douban_candidates_cache[norm_t] = (time.time() + 6 * 3600.0, cands)
+                if not cands:
+                    continue
+
+                cands_sorted = sorted(
+                    cands,
+                    key=lambda x: (-float(x[0].get("avg_speed_kbps") or 0), -float(x[0].get("score") or 0)),
+                )
+                picked = None
+                for s_best, item_best in cands_sorted:
+                    lines = parse_cms_play_lines(item_best.get("vod_play_from", ""), item_best.get("vod_play_url", ""))
+                    for _fl, eps in lines[:1]:
+                        if eps and is_hls_url(eps[0][1]):
+                            picked = (s_best, eps[0][1])
+                            break
+                    if picked:
+                        break
+                if not picked:
+                    continue
+
+                s_best, raw_url = picked
+                fetched = http_fetch_bytes(raw_url, headers=s_best.get("headers"), max_bytes=512 * 1024, timeout=6.0)
+                if not fetched:
+                    continue
+                media_url, ct, raw_bytes = fetched
+                raw_text = raw_bytes.decode("utf-8", errors="ignore").lstrip("\ufeff")
+                if is_master_playlist(raw_text):
+                    sub_url = select_best_variant(raw_text, media_url, prefer_1080p=True)
+                    if sub_url:
+                        sub = http_fetch_bytes(sub_url, headers=s_best.get("headers"), max_bytes=512 * 1024, timeout=6.0)
+                        if sub:
+                            media_url, ct, raw_bytes = sub
+                            raw_text = raw_bytes.decode("utf-8", errors="ignore").lstrip("\ufeff")
+                if "#EXTM3U" not in raw_text or "#EXTINF" not in raw_text:
+                    continue
+
+                WARM_CACHE.put_warmed(raw_url, ct or "application/vnd.apple.mpegurl", raw_bytes, keep_on_read=True, final_url=media_url)
+                res = filter_playlist(raw_text, media_url, source_key=s_best["key"], enable_filter=enable_ad)
+                if not res.seg_urls:
+                    continue
+
+                # Deterministic token matches _rewrite_play_url() so TV hits /vol2 cache at 0ms!
+                token = WARM_CACHE.register_token(raw_url, source_key=s_best["key"], ttl_sec=24 * 3600.0)
+                t_start = time.time()
+                dl_cnt, target_n = self._lan_accel.cache_full_stream_idle(
+                    stream_id=token,
+                    seg_urls=res.seg_urls,
+                    key_urls=res.key_urls,
+                    source_key=s_best["key"],
+                    headers=s_best.get("headers"),
+                    stop_event=self._stop_event,
+                    max_segments=max_segments_per_movie,
+                )
+                elapsed = time.time() - t_start
+                cached_cnt += 1
+                results.append(
+                    {
+                        "title": title,
+                        "source": s_best["name"],
+                        "token": token,
+                        "downloaded": dl_cnt,
+                        "total_segments": target_n,
+                        "elapsed_sec": round(elapsed, 1),
+                    }
+                )
+                self.store.add_log(
+                    "prewarm",
+                    "凌晨电影预存",
+                    "ready_1080p",
+                    f"《{title}》已预存至 /vol2（源:{s_best['name']}，新下 {dl_cnt}/{target_n} 片，耗时 {elapsed:.1f}s）",
+                )
+
+            return {"ok": True, "movies": results}
+        finally:
+            self._nightly_running = False
+            self._nightly_lock.release()
+
     def _scheduler_loop(self) -> None:
-        """Run daily 02:00 AM full scan AND daily 20:30 evening-peak Top-15 lightweight re-benchmark."""
+        """Run daily 02:00 AM full scan, 03:00 AM Douban Top-2 full-movie disk pre-cache, and 20:30 evening-peak recheck."""
         while not self._stop_event.is_set():
             settings = self.store.get_settings()
             full_hour = int(settings.get("daily_scan_hour", 2) or 2) % 24
@@ -268,12 +396,18 @@ class VodAggregator:
             if next_peak <= now:
                 next_peak += timedelta(days=1)
 
-            if next_peak < next_full:
-                next_run, kind = next_peak, "peak"
-                label = "晚高峰 Top15 带宽复测"
-            else:
-                next_run, kind = next_full, "full"
-                label = "每日凌晨全量测速"
+            candidates_sched: List[Tuple[datetime, str, str]] = [
+                (next_full, "full", "每日凌晨全量测速"),
+                (next_peak, "peak", "晚高峰 Top15 带宽复测"),
+            ]
+            if settings.get("enable_nightly_movie_cache", True) and settings.get("enable_full_disk_cache", True):
+                next_nightly = now.replace(hour=3, minute=0, second=0, microsecond=0)
+                if next_nightly <= now:
+                    next_nightly += timedelta(days=1)
+                candidates_sched.append((next_nightly, "nightly_cache", "凌晨3点豆瓣热片紫盘预存"))
+
+            candidates_sched.sort(key=lambda x: x[0])
+            next_run, kind, label = candidates_sched[0]
 
             wait_sec = max(10.0, (next_run - now).total_seconds())
             self.store.add_log(
@@ -286,8 +420,8 @@ class VodAggregator:
                 return
             try:
                 self.store.add_log("scheduler", "定时巡检", "info", f"开始执行 {label}")
-                if kind == "peak":
-                    self.recheck_top_and_promote()
+                if kind == "nightly_cache":
+                    self.prewarm_douban_movies_to_disk()
                 else:
                     self.recheck_top_and_promote()
             except Exception as exc:
@@ -1182,7 +1316,7 @@ class VodAggregator:
 
         # Rank candidate lines immediately by pre-measured real bandwidth & quality score (NO blocking probe!)
         # and fire async background WARM pre-fetching of the #1 line's M3U8 + Seg0 + Seg1 into NAS RAM!
-        ranked_lines: List[Tuple[float, float, str, str, Dict[str, Any], str]] = []
+        ranked_lines: List[Tuple[float, float, str, str, Dict[str, Any], str, List[Tuple[str, str]], List[str]]] = []
         seen_ep_urls = set()
         for s, item in candidates:
             lines = parse_cms_play_lines(item.get("vod_play_from", ""), item.get("vod_play_url", ""))
@@ -1199,23 +1333,56 @@ class VodAggregator:
                 label = f"{s['name']}-{tier_txt}{spd_txt}"
                 ep_parts = []
                 rewritten_urls = [self._rewrite_play_url(eu, s["key"], base, enable_proxy) for _en, eu in eps]
+                tok_list: List[str] = []
                 for idx_ep, (en, eu) in enumerate(eps):
                     rw = rewritten_urls[idx_ep]
+                    tok_ep = rw.split("/proxy/m3u8/", 1)[1].split("/", 1)[0] if "/proxy/m3u8/" in rw else ""
+                    tok_list.append(tok_ep)
                     # Register next-episode pre-warm + full /vol2 disk cache link (episode N -> episode N+1)
-                    if enable_proxy and idx_ep + 1 < len(eps) and "/proxy/m3u8/" in rw and is_hls_url(eps[idx_ep + 1][1]):
-                        tok_ep = rw.split("/proxy/m3u8/", 1)[1].split("/", 1)[0]
+                    if enable_proxy and tok_ep and idx_ep + 1 < len(eps) and is_hls_url(eps[idx_ep + 1][1]):
                         nxt_rw = rewritten_urls[idx_ep + 1]
                         tok_nxt = nxt_rw.split("/proxy/m3u8/", 1)[1].split("/", 1)[0] if "/proxy/m3u8/" in nxt_rw else ""
                         WARM_CACHE.set_next_episode(tok_ep, eps[idx_ep + 1][1], s["key"], next_token=tok_nxt)
                     ep_parts.append(f"{en}${rw}")
                 rewritten = "#".join(ep_parts)
-                ranked_lines.append((-src_spd, -src_score, label, rewritten, s, eps[0][1]))
+                ranked_lines.append((-src_spd, -src_score, label, rewritten, s, eps[0][1], eps, tok_list))
 
         ranked_lines.sort(key=lambda x: (x[0], x[1]))
 
+        # v2.2: Register seamless server-side 502/404 backup lines for each episode token!
+        if enable_proxy and len(ranked_lines) >= 2:
+            norm_maps = []
+            for rl in ranked_lines:
+                ep_map: Dict[str, str] = {}
+                for en, eu in rl[6]:
+                    if is_hls_url(eu):
+                        ep_map[re.sub(r"\s+", "", en.lower())] = eu
+                norm_maps.append(ep_map)
+            for li, rl in enumerate(ranked_lines):
+                eps_i = rl[6]
+                toks_i = rl[7]
+                for idx_ep, (en, eu) in enumerate(eps_i):
+                    tok_ep = toks_i[idx_ep]
+                    if not tok_ep:
+                        continue
+                    en_key = re.sub(r"\s+", "", en.lower())
+                    backups: List[Tuple[str, str]] = []
+                    for lj, other_rl in enumerate(ranked_lines):
+                        if lj == li:
+                            continue
+                        b_url = norm_maps[lj].get(en_key)
+                        if not b_url and idx_ep < len(other_rl[6]) and is_hls_url(other_rl[6][idx_ep][1]):
+                            b_url = other_rl[6][idx_ep][1]
+                        if b_url and b_url != eu:
+                            backups.append((b_url, other_rl[4]["key"]))
+                        if len(backups) >= 3:
+                            break
+                    if backups:
+                        WARM_CACHE.set_backup_urls(tok_ep, backups)
+
         # Async pre-warm top 1-2 lines into NAS RAM so ExoPlayer hits 0ms RAM cache immediately!
         if enable_proxy and warm_seg and ranked_lines:
-            for _, _, _, _, s_obj, first_ep_url in ranked_lines[:2]:
+            for _, _, _, _, s_obj, first_ep_url, _, _ in ranked_lines[:2]:
                 threading.Thread(
                     target=probe_url,
                     kwargs={
