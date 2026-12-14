@@ -30,8 +30,40 @@ class AppContext:
         self.aggregator = VodAggregator(self.store)
         settings = self.store.get_settings()
         self.lan_accel = LanStreamAccelerator(data_dir, max_disk_gb=float(settings.get("disk_cache_gb", 10) or 10))
+        self.lan_accel.set_next_ep_resolver(self._resolve_next_ep_for_disk)
         self.www_dir = www_dir
         self.aggregator.start_scheduler()
+
+    def _resolve_next_ep_for_disk(self, nxt_url: str, source_key: str):
+        """Fetch & ad-filter Episode N+1 M3U8 so P2 can cache the entire next episode onto /vol2."""
+        try:
+            settings = self.store.get_settings()
+            enable_ad = bool(settings.get("enable_ad_filter", True))
+            warmed = WARM_CACHE.get_warmed(nxt_url, evict_large=False)
+            if warmed:
+                media_url = warmed.final_url or nxt_url
+                raw_text = warmed.data.decode("utf-8", errors="ignore")
+            else:
+                fetched = http_fetch_bytes(nxt_url, max_bytes=512 * 1024, timeout=4.5)
+                if not fetched:
+                    return None
+                media_url, ct, raw_bytes = fetched
+                raw_text = raw_bytes.decode("utf-8", errors="ignore").lstrip("\ufeff")
+                if is_master_playlist(raw_text):
+                    sub_url = select_best_variant(raw_text, media_url, prefer_1080p=True)
+                    if sub_url:
+                        sub = http_fetch_bytes(sub_url, max_bytes=512 * 1024, timeout=4.5)
+                        if sub:
+                            media_url, ct, raw_bytes = sub
+                            raw_text = raw_bytes.decode("utf-8", errors="ignore").lstrip("\ufeff")
+                WARM_CACHE.put_warmed(nxt_url, ct or "application/vnd.apple.mpegurl", raw_bytes, keep_on_read=True, final_url=media_url)
+            res = filter_playlist(raw_text, media_url, source_key=source_key, enable_filter=enable_ad)
+            if res.seg_urls:
+                self.store.add_log("prewarm", source_key or "追剧缓存", "info", f"当前集已落盘，后台开始将下一集整集（{len(res.seg_urls)}片）缓存至 /vol2")
+                return res.seg_urls, res.key_urls
+        except Exception:
+            pass
+        return None
 
 
 def _parse_tvbox_import(raw_text: str) -> List[Dict[str, Any]]:
@@ -560,6 +592,9 @@ def make_handler(ctx: AppContext):
                 ordered_keys = [k for k, _ in sorted(key_index_map.items(), key=lambda kv: kv[1])]
                 src_obj = ctx.store.get_source(source_key) if source_key else None
                 src_hdrs = src_obj.get("headers") if src_obj else {}
+                nxt_info = WARM_CACHE.get_next_episode(token)
+                nxt_ep_u = nxt_info[0] if nxt_info else ""
+                nxt_ep_tok = nxt_info[2] if nxt_info else ""
                 ctx.lan_accel.register_stream(
                     stream_id=token,
                     seg_urls=final_res.seg_urls,
@@ -567,6 +602,8 @@ def make_handler(ctx: AppContext):
                     source_key=source_key,
                     headers=src_hdrs,
                     enable_full_cache=enable_full_disk,
+                    next_ep_url=nxt_ep_u,
+                    next_ep_token=nxt_ep_tok,
                 )
                 if final_res.removed_segments > 0:
                     ctx.store.add_ads_removed(source_key, final_res.removed_segments)
@@ -605,7 +642,7 @@ def make_handler(ctx: AppContext):
             # Silent background pre-warm of Next Episode (episode N+1) for instant binge-watching!
             nxt = WARM_CACHE.get_next_episode(token)
             if nxt:
-                nxt_url, nxt_src = nxt
+                nxt_url, nxt_src, _nxt_tok = nxt
                 if not WARM_CACHE.get_warmed(nxt_url, evict_large=False):
                     nxt_mode = "warm" if use_warm_seg else "light"
                     threading.Thread(

@@ -1198,12 +1198,15 @@ class VodAggregator:
                 seen_ep_urls.add(eps[0][1])
                 label = f"{s['name']}-{tier_txt}{spd_txt}"
                 ep_parts = []
+                rewritten_urls = [self._rewrite_play_url(eu, s["key"], base, enable_proxy) for _en, eu in eps]
                 for idx_ep, (en, eu) in enumerate(eps):
-                    rw = self._rewrite_play_url(eu, s["key"], base, enable_proxy)
-                    # Register next-episode pre-warm link (episode N -> episode N+1)
+                    rw = rewritten_urls[idx_ep]
+                    # Register next-episode pre-warm + full /vol2 disk cache link (episode N -> episode N+1)
                     if enable_proxy and idx_ep + 1 < len(eps) and "/proxy/m3u8/" in rw and is_hls_url(eps[idx_ep + 1][1]):
                         tok_ep = rw.split("/proxy/m3u8/", 1)[1].split("/", 1)[0]
-                        WARM_CACHE.set_next_episode(tok_ep, eps[idx_ep + 1][1], s["key"])
+                        nxt_rw = rewritten_urls[idx_ep + 1]
+                        tok_nxt = nxt_rw.split("/proxy/m3u8/", 1)[1].split("/", 1)[0] if "/proxy/m3u8/" in nxt_rw else ""
+                        WARM_CACHE.set_next_episode(tok_ep, eps[idx_ep + 1][1], s["key"], next_token=tok_nxt)
                     ep_parts.append(f"{en}${rw}")
                 rewritten = "#".join(ep_parts)
                 ranked_lines.append((-src_spd, -src_score, label, rewritten, s, eps[0][1]))

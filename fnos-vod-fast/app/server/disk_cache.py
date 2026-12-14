@@ -413,6 +413,8 @@ class StreamSession:
     current_idx: int = 0
     last_client_ts: float = field(default_factory=time.time)
     p2_cursor: int = 0
+    next_ep_url: str = ""
+    next_ep_token: str = ""
     next_ep_triggered: bool = False
 
 
@@ -433,6 +435,10 @@ class LanStreamAccelerator:
         self._p1_exec = ThreadPoolExecutor(max_workers=2, thread_name_prefix="lan-p1")
         self._p2_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lan-p2")
         self._p2_queued: set = set()
+        self._next_ep_resolver = None
+
+    def set_next_ep_resolver(self, fn) -> None:
+        self._next_ep_resolver = fn
 
     def register_stream(
         self,
@@ -442,6 +448,8 @@ class LanStreamAccelerator:
         source_key: str = "",
         headers: Optional[Dict[str, str]] = None,
         enable_full_cache: bool = True,
+        next_ep_url: str = "",
+        next_ep_token: str = "",
     ) -> StreamSession:
         now = time.time()
         with self._lock:
@@ -456,6 +464,8 @@ class LanStreamAccelerator:
                     current_idx=0,
                     last_client_ts=now,
                     p2_cursor=0,
+                    next_ep_url=next_ep_url,
+                    next_ep_token=next_ep_token,
                 )
                 self._sessions[stream_id] = sess
                 if len(self._sessions) > 64:
@@ -463,6 +473,10 @@ class LanStreamAccelerator:
                     self._sessions.pop(oldest.stream_id, None)
             else:
                 sess.last_client_ts = now
+                if next_ep_url:
+                    sess.next_ep_url = next_ep_url
+                if next_ep_token:
+                    sess.next_ep_token = next_ep_token
             self._active_stream_id = stream_id
 
         # Kick off P1 prefetch for segments 0..5 immediately
@@ -547,6 +561,42 @@ class LanStreamAccelerator:
                 idx += 1
                 sess.p2_cursor = idx
             self.disk.evict_if_needed(active_stream_id=sess.stream_id)
+
+            # Once Episode N is fully cached onto /vol2 and user is still watching, silently cache Episode N+1!
+            if (
+                sess.next_ep_url
+                and sess.next_ep_token
+                and not sess.next_ep_triggered
+                and self._next_ep_resolver is not None
+                and (time.time() - sess.last_client_ts <= self.IDLE_BRAKE_SEC)
+                and self._active_stream_id == sess.stream_id
+            ):
+                sess.next_ep_triggered = True
+                resolved = self._next_ep_resolver(sess.next_ep_url, sess.source_key)
+                if resolved:
+                    nxt_segs, nxt_keys = resolved
+                    nxt_sess = StreamSession(
+                        stream_id=sess.next_ep_token,
+                        source_key=sess.source_key,
+                        seg_urls=nxt_segs,
+                        key_urls=nxt_keys,
+                        headers=dict(sess.headers),
+                        last_client_ts=sess.last_client_ts,
+                    )
+                    with self._lock:
+                        self._sessions.setdefault(nxt_sess.stream_id, nxt_sess)
+                    for n_idx in range(len(nxt_segs)):
+                        if time.time() - sess.last_client_ts > self.IDLE_BRAKE_SEC:
+                            break
+                        if self._active_stream_id != sess.stream_id:
+                            break
+                        while self._p0_active > 0:
+                            time.sleep(0.15)
+                        if not self.disk.has_seg(nxt_sess.stream_id, n_idx):
+                            self._prefetch_one(nxt_sess, n_idx, True)
+                            if n_idx % 20 == 0:
+                                self.disk.evict_if_needed(active_stream_id=sess.stream_id)
+                    self.disk.evict_if_needed(active_stream_id=sess.stream_id)
         finally:
             with self._lock:
                 self._p2_queued.discard(sess.stream_id)
