@@ -83,6 +83,87 @@ def _cms_request(api_url: str, params: Dict[str, Any], headers: Optional[Dict[st
         return None
 
 
+_BAD_BACKUP_EP_WORDS = ("预告", "花絮", "彩蛋", "先导", "片花", "抢先", "枪版", "trailer", "preview")
+_BAD_BACKUP_EP_ASCII_RE = re.compile(r"(?:^|[^a-z0-9])(tc|ts|cam)(?:$|[^a-z0-9])", re.IGNORECASE)
+
+
+def _normalize_ep_key(ep_name: str, total_eps: int) -> Optional[str]:
+    """Strictly normalize an episode label for safe failover matching.
+    Returns None for trailers/CAM/preview clips so they are never used as backups.
+    """
+    raw = (ep_name or "").strip()
+    low = re.sub(r"\s+", "", raw.lower())
+    if any(w in low for w in _BAD_BACKUP_EP_WORDS):
+        return None
+    if _BAD_BACKUP_EP_ASCII_RE.search(raw):
+        return None
+    if total_eps == 1:
+        return "__single_movie__"
+    # Date-based variety show episode (e.g. 20261201)
+    m_date = re.search(r"(20\d{6})", low)
+    if m_date:
+        return f"date:{m_date.group(1)}"
+    # Standard numbered episode: 第01集 / 第1话 / 第3期 / EP01 / E1 / 01
+    m_ep = (
+        re.search(r"第\s*0*(\d+)\s*[集话期回]", low)
+        or re.search(r"(?:^|[^a-z])(?:ep|e)0*(\d+)(?:$|[^0-9])", low)
+        or re.fullmatch(r"0*(\d+)", low)
+    )
+    if m_ep:
+        return f"ep:{int(m_ep.group(1))}"
+    return f"raw:{low}" if low else None
+
+
+def register_strict_backups(ranked_lines: List[Tuple[Any, ...]]) -> None:
+    """Register server-side failover backups ONLY when title AND episode match strictly (no blind index fallback)."""
+    if len(ranked_lines) < 2:
+        return
+    norm_maps: List[Dict[str, str]] = []
+    for rl in ranked_lines:
+        eps = rl[6]
+        ep_map: Dict[str, str] = {}
+        n_eps = len(eps)
+        for en, eu in eps:
+            if not is_hls_url(eu):
+                continue
+            ek = _normalize_ep_key(en, n_eps)
+            if ek and ek not in ep_map:
+                ep_map[ek] = eu
+        norm_maps.append(ep_map)
+
+    for li, rl in enumerate(ranked_lines):
+        eps_i = rl[6]
+        toks_i = rl[7]
+        title_i = rl[8]
+        n_i = len(eps_i)
+        if not title_i:
+            continue
+        for idx_ep, (en, eu) in enumerate(eps_i):
+            tok_ep = toks_i[idx_ep]
+            if not tok_ep:
+                continue
+            ek = _normalize_ep_key(en, n_i)
+            if not ek:
+                continue
+            backups: List[Tuple[str, str]] = []
+            for lj, other_rl in enumerate(ranked_lines):
+                if lj == li:
+                    continue
+                # Strict title equality: fuzzy-matched titles never cross-failover!
+                if other_rl[8] != title_i:
+                    continue
+                # Single-movie never pairs with multi-episode series
+                if (n_i == 1) != (len(other_rl[6]) == 1):
+                    continue
+                b_url = norm_maps[lj].get(ek)
+                if b_url and b_url != eu:
+                    backups.append((b_url, other_rl[4]["key"]))
+                if len(backups) >= 3:
+                    break
+            if backups:
+                WARM_CACHE.set_backup_urls(tok_ep, backups)
+
+
 def parse_cms_play_lines(vod_play_from: str, vod_play_url: str) -> List[Tuple[str, List[Tuple[str, str]]]]:
     """Parse MacCMS vod_play_from ('line1$$$line2') and vod_play_url ('ep1$url1#ep2$url2$$$...')."""
     flags = [f.strip() for f in (vod_play_from or "").split("$$$") if f.strip()]
@@ -1316,7 +1397,7 @@ class VodAggregator:
 
         # Rank candidate lines immediately by pre-measured real bandwidth & quality score (NO blocking probe!)
         # and fire async background WARM pre-fetching of the #1 line's M3U8 + Seg0 + Seg1 into NAS RAM!
-        ranked_lines: List[Tuple[float, float, str, str, Dict[str, Any], str, List[Tuple[str, str]], List[str]]] = []
+        ranked_lines: List[Tuple[float, float, str, str, Dict[str, Any], str, List[Tuple[str, str]], List[str], str]] = []
         seen_ep_urls = set()
         for s, item in candidates:
             lines = parse_cms_play_lines(item.get("vod_play_from", ""), item.get("vod_play_url", ""))
@@ -1324,6 +1405,7 @@ class VodAggregator:
             src_score = float(s.get("score") or 0)
             spd_txt = f" {src_spd/1024:.1f}M/s" if src_spd >= 1024 else (f" {int(src_spd)}K/s" if src_spd > 0 else "")
             tier_txt = s.get("last_tier") if s.get("last_tier") in ("4K", "1080P", "720P") else "高清"
+            item_norm_title = re.sub(r"\W+", "", (item.get("vod_name") or "").lower())
             for flag, eps in lines[:2]:
                 if not is_direct_stream_url(eps[0][1]):
                     continue
@@ -1345,44 +1427,17 @@ class VodAggregator:
                         WARM_CACHE.set_next_episode(tok_ep, eps[idx_ep + 1][1], s["key"], next_token=tok_nxt)
                     ep_parts.append(f"{en}${rw}")
                 rewritten = "#".join(ep_parts)
-                ranked_lines.append((-src_spd, -src_score, label, rewritten, s, eps[0][1], eps, tok_list))
+                ranked_lines.append((-src_spd, -src_score, label, rewritten, s, eps[0][1], eps, tok_list, item_norm_title))
 
         ranked_lines.sort(key=lambda x: (x[0], x[1]))
 
-        # v2.2: Register seamless server-side 502/404 backup lines for each episode token!
+        # v2.2.1: Strict server-side failover binding (exact title + exact episode number; zero blind index fallback)
         if enable_proxy and len(ranked_lines) >= 2:
-            norm_maps = []
-            for rl in ranked_lines:
-                ep_map: Dict[str, str] = {}
-                for en, eu in rl[6]:
-                    if is_hls_url(eu):
-                        ep_map[re.sub(r"\s+", "", en.lower())] = eu
-                norm_maps.append(ep_map)
-            for li, rl in enumerate(ranked_lines):
-                eps_i = rl[6]
-                toks_i = rl[7]
-                for idx_ep, (en, eu) in enumerate(eps_i):
-                    tok_ep = toks_i[idx_ep]
-                    if not tok_ep:
-                        continue
-                    en_key = re.sub(r"\s+", "", en.lower())
-                    backups: List[Tuple[str, str]] = []
-                    for lj, other_rl in enumerate(ranked_lines):
-                        if lj == li:
-                            continue
-                        b_url = norm_maps[lj].get(en_key)
-                        if not b_url and idx_ep < len(other_rl[6]) and is_hls_url(other_rl[6][idx_ep][1]):
-                            b_url = other_rl[6][idx_ep][1]
-                        if b_url and b_url != eu:
-                            backups.append((b_url, other_rl[4]["key"]))
-                        if len(backups) >= 3:
-                            break
-                    if backups:
-                        WARM_CACHE.set_backup_urls(tok_ep, backups)
+            register_strict_backups(ranked_lines)
 
         # Async pre-warm top 1-2 lines into NAS RAM so ExoPlayer hits 0ms RAM cache immediately!
         if enable_proxy and warm_seg and ranked_lines:
-            for _, _, _, _, s_obj, first_ep_url, _, _ in ranked_lines[:2]:
+            for _, _, _, _, s_obj, first_ep_url, _, _, _ in ranked_lines[:2]:
                 threading.Thread(
                     target=probe_url,
                     kwargs={

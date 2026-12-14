@@ -319,6 +319,35 @@ class TestVodFast(unittest.TestCase):
             dl2, total2 = accel.cache_full_stream_idle("tok_nightly", [u0, u1], [], "aqyzy")
             self.assertEqual((dl2, total2), (0, 2))
 
+    def test_strict_backup_matching_prevents_mismatch(self):
+        from aggregator import register_strict_backups
+
+        # 1. Series: 第01集 <-> EP01 matches; missing 第02集 does NOT fall back to 第03集; different title NEVER pairs!
+        rl_a = (-3000, -0.9, "A", "", {"key": "srcA"}, "https://a/1.m3u8",
+                [("第01集", "https://a/1.m3u8"), ("第02集", "https://a/2.m3u8")],
+                ["tok_s_ep1", "tok_s_ep2"], "狂飙")
+        rl_b = (-2000, -0.8, "B", "", {"key": "srcB"}, "https://b/pre.m3u8",
+                [("先导片", "https://b/pre.m3u8"), ("EP1", "https://b/1.m3u8"), ("第03集", "https://b/3.m3u8")],
+                ["tok_b_pre", "tok_b_1", "tok_b_3"], "狂飙")
+        rl_wrong_title = (-1000, -0.7, "C", "", {"key": "srcC"}, "https://c/2.m3u8",
+                          [("第01集", "https://c/1.m3u8"), ("第02集", "https://c/2.m3u8")],
+                          ["tok_c_1", "tok_c_2"], "狂飙第二季")
+        register_strict_backups([rl_a, rl_b, rl_wrong_title])
+
+        self.assertEqual(WARM_CACHE.get_backup_urls("tok_s_ep1"), [("https://b/1.m3u8", "srcB")])
+        # Ep2 missing in srcB and wrong title in srcC -> MUST remain empty!
+        self.assertEqual(WARM_CACHE.get_backup_urls("tok_s_ep2"), [])
+
+        # 2. Single-episode movie: HD中字 <-> 正片 matches, but TC枪版/预告片 is rejected!
+        m_a = (-3000, -0.9, "MA", "", {"key": "mA"}, "https://ma/m.m3u8",
+               [("HD中字", "https://ma/m.m3u8")], ["tok_m_a"], "封神第一部")
+        m_b = (-2000, -0.8, "MB", "", {"key": "mB"}, "https://mb/m.m3u8",
+               [("正片", "https://mb/m.m3u8")], ["tok_m_b"], "封神第一部")
+        m_tc = (-1500, -0.8, "MC", "", {"key": "mC"}, "https://mc/tc.m3u8",
+                [("TC抢先版", "https://mc/tc.m3u8")], ["tok_m_c"], "封神第一部")
+        register_strict_backups([m_a, m_b, m_tc])
+        self.assertEqual(WARM_CACHE.get_backup_urls("tok_m_a"), [("https://mb/m.m3u8", "mB")])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
