@@ -36,7 +36,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "disk_cache_gb": 10,           # v2.0 Disk LRU cache cap in GB
     "enable_douban_home": True,    # Use Douban hot movie/TV wall on home page
     "target_1080p_count": 100,     # Initial deduplicated source pool target (100 sources)
-    "top_fast_limit": 8,           # Active Top N fastest sources (default 8)
+    "top_fast_limit": 10,          # Active Top N fastest sources (default 10)
     "github_max_sources": 100,     # Max sources per GitHub crawl round
     "daily_scan_hour": 2,          # Daily full scan hour (02:00 local time)
     "probe_timeout_sec": 3.5,      # HTTP probe timeout

@@ -1386,13 +1386,17 @@ class VodAggregator:
         title = decoded.get("t", "")
         douban_cover = decoded.get("p", "")
 
-        top_limit = max(1, int(settings.get("top_fast_limit", 8) or 8))
+        top_limit = max(1, int(settings.get("top_fast_limit", 10) or 10))
         sources = self._healthy_sources(only_site)[:top_limit]
         src_map = {s["key"]: s for s in sources}
         if src_key != "douban" and src_key not in src_map:
             s_direct = self.store.get_source(src_key)
             if s_direct:
                 src_map[src_key] = s_direct
+
+        # v2.2.3: Detect if the original source in watch history was eliminated/deleted!
+        src_eliminated = src_key != "douban" and src_key not in src_map
+        revive_sources = self._healthy_sources("")[:top_limit] if (src_eliminated and only_site) else sources
 
         # Fast-path: Douban home items already pre-resolved in NAS RAM -> 0ms candidate lookup!
         candidates: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
@@ -1404,7 +1408,7 @@ class VodAggregator:
 
         if not candidates:
             fetch_futs = []
-            pool = ThreadPoolExecutor(max_workers=6)
+            pool = ThreadPoolExecutor(max_workers=8)
             try:
                 if src_key != "douban" and src_key in src_map:
                     s0 = src_map[src_key]
@@ -1413,8 +1417,9 @@ class VodAggregator:
                             lambda: (s0, (_cms_request(s0["api_url"], {"ac": "detail", "ids": vod_id}, headers=s0.get("headers"), timeout=2.5) or {}).get("list"))
                         )
                     )
-                if not only_site and title:
-                    other_srcs = [s for s in sources if s["key"] != src_key][: (6 if src_key == "douban" else 3)]
+                if (not only_site or src_eliminated) and title:
+                    max_cross = 8 if (src_key == "douban" or src_eliminated) else 3
+                    other_srcs = [s for s in revive_sources if s["key"] != src_key][:max_cross]
                     for os_src in other_srcs:
                         def _fetch_same(s=os_src):
                             sd = _cms_request(s["api_url"], {"ac": "detail", "wd": title}, headers=s.get("headers"), timeout=2.2)
@@ -1431,7 +1436,7 @@ class VodAggregator:
                         fetch_futs.append(pool.submit(_fetch_same))
 
                 try:
-                    for f in as_completed(fetch_futs, timeout=2.6):
+                    for f in as_completed(fetch_futs, timeout=2.8):
                         try:
                             s_obj, lst = f.result()
                             if isinstance(lst, list) and lst:
@@ -1442,6 +1447,35 @@ class VodAggregator:
                     pass
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
+
+            # Second-wave revival: if original source failed/eliminated and Top sources had 0 hits, search all healthy + bench!
+            if not candidates and title:
+                fallback_pool = self._healthy_sources("")[:top_limit]
+                seen_k = {s["key"] for s in fallback_pool}
+                for s in self.store.list_sources():
+                    if len(fallback_pool) >= top_limit + 6:
+                        break
+                    if (
+                        s["enabled"]
+                        and not s["is_circuit_open"]
+                        and s["key"] not in seen_k
+                        and s["status"] in ("ready_1080p", "ready_720p", "low_res")
+                        and not (block_adult and is_adult_content(s.get("name", ""), "", s.get("api_url", "")))
+                    ):
+                        fallback_pool.append(s)
+                        seen_k.add(s["key"])
+                if fallback_pool:
+                    revived = self._search_candidates_by_title(title, norm_title, fallback_pool, timeout=2.5)
+                    if revived:
+                        candidates.extend(revived)
+
+            if candidates and (src_eliminated or (only_site and all(c[0]["key"] != only_site for c in candidates))):
+                self.store.add_log(
+                    "cms",
+                    "历史复活",
+                    "ready_1080p",
+                    f"原源({src_key})已淘汰或失效，已按片名「{title}」自动从当前极速源无缝复活 {len(candidates)} 条源",
+                )
             if src_key == "douban" and candidates and norm_title:
                 self._douban_candidates_cache[norm_title] = (time.time() + 3 * 3600.0, list(candidates))
 

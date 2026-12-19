@@ -348,6 +348,42 @@ class TestVodFast(unittest.TestCase):
         register_strict_backups([m_a, m_b, m_tc])
         self.assertEqual(WARM_CACHE.get_backup_urls("tok_m_a"), [("https://mb/m.m3u8", "mB")])
 
+    def test_history_revival_when_source_deleted(self):
+        import aggregator as agg_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            store.upsert_source("alive_src", "存活极速源", "https://alive.test/api.php/provide/vod/")
+            store.record_probe_result("alive_src", True, 120, "1080P", "1920x1080", "H.264", speed_kbps=2500.0)
+            agg = agg_mod.VodAggregator(store)
+            agg.stop_scheduler()
+
+            # History vod_id pointing to an eliminated source 'dead_src_1' on single-site endpoint
+            old_vod_id = agg._encode_id("dead_src_1", "999", "咖宝车神之时空守护")
+            orig_req = agg_mod._cms_request
+
+            def _fake_cms(api_url, params, headers=None, timeout=3.0):
+                if "alive.test" in api_url and params.get("wd") == "咖宝车神之时空守护":
+                    return {
+                        "list": [{
+                            "vod_id": "777",
+                            "vod_name": "咖宝车神之时空守护",
+                            "vod_pic": "https://alive.test/p.jpg",
+                            "vod_play_from": "m3u8",
+                            "vod_play_url": "第01集$https://alive.test/ep1.m3u8",
+                        }]
+                    }
+                return None
+
+            agg_mod._cms_request = _fake_cms
+            try:
+                resp = agg._cms_detail(old_vod_id, "http://192.168.193.39:18690", only_site="dead_src_1")
+                self.assertEqual(len(resp["list"]), 1)
+                self.assertEqual(resp["list"][0]["vod_id"], old_vod_id)
+                self.assertIn("/proxy/m3u8/", resp["list"][0]["vod_play_url"])
+                self.assertIn("存活极速源", resp["list"][0]["vod_play_from"])
+            finally:
+                agg_mod._cms_request = orig_req
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
