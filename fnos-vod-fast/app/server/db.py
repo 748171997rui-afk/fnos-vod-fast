@@ -202,6 +202,17 @@ class Store:
                     ads_removed INTEGER NOT NULL DEFAULT 0,
                     message TEXT NOT NULL DEFAULT ''
                 );
+
+                CREATE TABLE IF NOT EXISTS proxy_tokens (
+                    token TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    source_key TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    ep_name TEXT NOT NULL DEFAULT '',
+                    total_eps INTEGER NOT NULL DEFAULT 1,
+                    backups_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at REAL NOT NULL DEFAULT 0
+                );
                 """
             )
             # Seamless schema migration for existing v1.0-v1.3 databases
@@ -516,3 +527,58 @@ class Store:
                 "SELECT * FROM check_logs ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ---------------- Persistent Proxy Tokens (v2.2.4 restart/expiry fallback) ----------------
+
+    def save_proxy_tokens_batch(self, items: List[Any]) -> None:
+        """Persist (token, url, source_key, title, ep_name, total_eps, backups_list) for restart/expiry revival."""
+        if not items:
+            return
+        now = time.time()
+        rows = []
+        for tok, url, skey, title, ep_name, total_eps, backups in items:
+            if not tok or not url:
+                continue
+            rows.append(
+                (
+                    tok,
+                    url,
+                    skey or "",
+                    (title or "")[:120],
+                    (ep_name or "")[:60],
+                    max(1, int(total_eps or 1)),
+                    json.dumps(backups or [], ensure_ascii=False),
+                    now,
+                )
+            )
+        if not rows:
+            return
+        with self._lock, self._conn() as conn:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO proxy_tokens
+                (token, url, source_key, title, ep_name, total_eps, backups_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            cnt = conn.execute("SELECT COUNT(*) AS c FROM proxy_tokens").fetchone()["c"]
+            if cnt > 1200:
+                conn.execute(
+                    "DELETE FROM proxy_tokens WHERE token NOT IN (SELECT token FROM proxy_tokens ORDER BY updated_at DESC LIMIT 1000)"
+                )
+
+    def get_proxy_token(self, token: str) -> Optional[Dict[str, Any]]:
+        if not token:
+            return None
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM proxy_tokens WHERE token=?", (token,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            raw_b = json.loads(d.get("backups_json") or "[]")
+            d["backups"] = [(str(x[0]), str(x[1])) for x in raw_b if isinstance(x, (list, tuple)) and len(x) >= 2]
+        except Exception:
+            d["backups"] = []
+        return d

@@ -544,6 +544,17 @@ def make_handler(ctx: AppContext):
 
         def _handle_proxy_m3u8(self, token: str) -> None:
             resolved = WARM_CACHE.resolve_token(token)
+            persisted = None
+            if not resolved:
+                persisted = ctx.store.get_proxy_token(token)
+                if persisted:
+                    url = persisted["url"]
+                    source_key = persisted.get("source_key", "")
+                    WARM_CACHE.register_token(url, source_key=source_key, ttl_sec=3600.0)
+                    if persisted.get("backups"):
+                        WARM_CACHE.set_backup_urls(token, persisted["backups"])
+                    resolved = (url, source_key)
+                    ctx.store.add_log("proxy", source_key or "续播兜底", "info", f"Token 已从持久化存储自动恢复（重启/隔天续播）")
             if not resolved:
                 ctx.store.add_log("proxy", "播放代理", "failed", f"M3U8 Token 无效或过期: {token[:16]}")
                 self._send_json({"error": "invalid or expired token"}, status=403)
@@ -593,6 +604,28 @@ def make_handler(ctx: AppContext):
                         )
                         source_key = b_src or source_key
                         break
+            # v2.2.4: Last-resort live cross-source episode revival by persisted title + ep_name!
+            if not got:
+                if persisted is None:
+                    persisted = ctx.store.get_proxy_token(token)
+                if persisted and persisted.get("title"):
+                    revived_list = ctx.aggregator.revive_episode_url(
+                        persisted["title"],
+                        persisted.get("ep_name", ""),
+                        int(persisted.get("total_eps", 1) or 1),
+                        exclude_source=source_key,
+                    )
+                    for r_url, r_src in revived_list:
+                        got = _fetch_m3u8(r_url, r_src)
+                        if got:
+                            ctx.store.add_log(
+                                "proxy",
+                                r_src or "动态复活",
+                                "ready_1080p",
+                                f"原源与备选均失效，已按「{persisted['title']}」({persisted.get('ep_name', '')})动态复活至 {r_src}",
+                            )
+                            source_key = r_src or source_key
+                            break
             if not got:
                 ctx.store.add_log("proxy", source_key or "播放代理", "failed", f"上游 M3U8 及备选线路均拉取失败: {url[:100]}")
                 self._send_json({"error": "upstream m3u8 failed"}, status=502)

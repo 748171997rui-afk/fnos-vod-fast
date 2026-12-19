@@ -384,6 +384,38 @@ class TestVodFast(unittest.TestCase):
             finally:
                 agg_mod._cms_request = orig_req
 
+    def test_persistent_token_survives_restart_and_deleted_site_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            www_dir = os.path.join(os.path.dirname(SERVER_DIR), "www")
+            ctx = AppContext(tmp, www_dir)
+            ctx.aggregator.stop_scheduler()
+            ctx.store.upsert_source("alive1", "存活源1", "https://alive1.test/api.php/provide/vod/")
+            ctx.store.record_probe_result("alive1", True, 100, "1080P", "1920x1080", "H.264", speed_kbps=2000.0)
+
+            # 1. Deleted single-site falls back to healthy pool instead of empty list
+            fb = ctx.aggregator._healthy_sources("deleted_old_site")
+            self.assertEqual(len(fb), 1)
+            self.assertEqual(fb[0]["key"], "alive1")
+
+            # 2. Persist token into SQLite WITHOUT registering it in RAM WARM_CACHE (simulates NAS restart!)
+            m3u8_url = "https://persisted.cdn.test/index.m3u8"
+            sample_m3u8 = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:5.0,\nseg0.ts\n#EXT-X-ENDLIST\n".encode("utf-8")
+            WARM_CACHE.put_warmed(m3u8_url, "application/vnd.apple.mpegurl", sample_m3u8, keep_on_read=True)
+            ctx.store.save_proxy_tokens_batch([("tok_survive_restart_1234", m3u8_url, "alive1", "测试影片", "第01集", 10, [])])
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(ctx))
+            httpd.ctx = ctx  # type: ignore
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urlopen(f"http://127.0.0.1:{port}/proxy/m3u8/tok_survive_restart_1234/index.m3u8", timeout=4) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertIn("/proxy/s/tok_survive_restart_1234/00000.ts", r.read().decode("utf-8"))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1089,7 +1089,10 @@ class VodAggregator:
     def _healthy_sources(self, only_site: str = "") -> List[Dict[str, Any]]:
         sources = self.store.list_sources()
         if only_site:
-            return [s for s in sources if s["key"] == only_site and s["enabled"]]
+            matched = [s for s in sources if s["key"] == only_site and s["enabled"]]
+            if matched:
+                return matched
+            # v2.2.4: If the requested single-site was eliminated/deleted, fall back to healthy pool instead of blank page!
         settings = self.store.get_settings()
         strict_1080p = bool(settings.get("strict_1080p", True))
         block_adult = bool(settings.get("block_adult", True))
@@ -1526,6 +1529,22 @@ class VodAggregator:
         if enable_proxy and len(ranked_lines) >= 2:
             register_strict_backups(ranked_lines)
 
+        # v2.2.4: Persist proxy tokens + metadata to SQLite in background so NAS restart / next-day resume never hits 403!
+        if enable_proxy and ranked_lines:
+            persist_rows = []
+            for rl in ranked_lines[:2]:
+                s_o = rl[4]
+                eps_l = rl[6]
+                toks_l = rl[7]
+                t_name = title or (candidates[0][1].get("vod_name") or "")
+                n_l = len(eps_l)
+                for idx_e, (en, eu) in enumerate(eps_l[:60]):
+                    tk = toks_l[idx_e]
+                    if tk:
+                        persist_rows.append((tk, eu, s_o["key"], t_name, en, n_l, WARM_CACHE.get_backup_urls(tk)))
+            if persist_rows:
+                threading.Thread(target=self.store.save_proxy_tokens_batch, args=(persist_rows,), daemon=True).start()
+
         # Async pre-warm top 1-2 lines into NAS RAM so ExoPlayer hits 0ms RAM cache immediately!
         if enable_proxy and warm_seg and ranked_lines:
             for _, _, _, _, s_obj, first_ep_url, _, _, _ in ranked_lines[:2]:
@@ -1559,3 +1578,42 @@ class VodAggregator:
             self._detail_cache.clear()
         self._detail_cache[cache_key] = (time.time() + 300.0, resp_obj)
         return resp_obj
+
+    def revive_episode_url(
+        self, title: str, ep_name: str, total_eps: int = 1, exclude_source: str = ""
+    ) -> List[Tuple[str, str]]:
+        """v2.2.4: Dynamically find strict-matched replacement HLS URLs for a dead/expired M3U8 token."""
+        title = (title or "").strip()
+        if not title:
+            return []
+        target_ek = _normalize_ep_key(ep_name, max(1, int(total_eps or 1)))
+        if not target_ek:
+            return []
+        norm_t = re.sub(r"\W+", "", title.lower())
+        settings = self.store.get_settings()
+        top_limit = max(1, int(settings.get("top_fast_limit", 10) or 10))
+        sources = [s for s in self._healthy_sources("")[:top_limit] if s["key"] != exclude_source]
+        if not sources:
+            return []
+        cands = self._search_candidates_by_title(title, norm_t, sources, timeout=2.5)
+        cands.sort(key=lambda x: (-float(x[0].get("avg_speed_kbps") or 0), -float(x[0].get("score") or 0)))
+        out: List[Tuple[str, str]] = []
+        seen = set()
+        for s_obj, item in cands:
+            item_norm = re.sub(r"\W+", "", (item.get("vod_name") or "").lower())
+            if item_norm != norm_t:
+                continue
+            lines = parse_cms_play_lines(item.get("vod_play_from", ""), item.get("vod_play_url", ""))
+            for _fl, eps in lines[:2]:
+                if (total_eps == 1) != (len(eps) == 1):
+                    continue
+                for en, eu in eps:
+                    if not is_hls_url(eu) or eu in seen:
+                        continue
+                    if _normalize_ep_key(en, len(eps)) == target_ek:
+                        seen.add(eu)
+                        out.append((eu, s_obj["key"]))
+                        break
+                if len(out) >= 3:
+                    return out
+        return out
