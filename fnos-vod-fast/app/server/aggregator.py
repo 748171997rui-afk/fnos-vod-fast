@@ -41,6 +41,7 @@ _ADULT_CONTENT_KEYWORDS = (
     "麻豆", "偷拍", "自拍", "乱伦", "丝袜", "制服", "激情", "诱惑", "女优", "禁片", "写真",
     "街拍", "草榴", "香蕉", "黄瓜", "抖阴", "快猫", "杏吧", "番号", "肉番", "中文字幕av",
     "日本av", "国产av", "欧美av", "av解说", "porn", "hentai", "nsfw", "18x", "jav",
+    "黑料", "heiliao", "吃瓜", "jkun", "hsck", "sezy", "caoliu",
 )
 
 
@@ -1089,10 +1090,33 @@ class VodAggregator:
         sources = self.store.list_sources()
         if only_site:
             return [s for s in sources if s["key"] == only_site and s["enabled"]]
-        healthy = [s for s in sources if s["enabled"] and not s["is_circuit_open"]]
-        if not healthy:
-            healthy = [s for s in sources if s["enabled"]]
-        return healthy
+        settings = self.store.get_settings()
+        strict_1080p = bool(settings.get("strict_1080p", True))
+        block_adult = bool(settings.get("block_adult", True))
+
+        # Deduplicate by normalized API URL (ignore trailing slash) and block adult/gossip sources
+        seen_urls = set()
+        clean: List[Dict[str, Any]] = []
+        for s in sources:
+            if not s["enabled"] or s["is_circuit_open"]:
+                continue
+            if block_adult and is_adult_content(s.get("name", ""), "", s.get("api_url", "")):
+                continue
+            norm_u = (s.get("api_url") or "").strip().rstrip("/").lower()
+            if norm_u in seen_urls:
+                continue
+            seen_urls.add(norm_u)
+            clean.append(s)
+
+        if strict_1080p:
+            ready = [s for s in clean if s["status"] == "ready_1080p"]
+        else:
+            ready = [s for s in clean if s["status"] in ("ready_1080p", "ready_720p")]
+        if ready:
+            return ready
+        if clean:
+            return clean
+        return [s for s in sources if s["enabled"]]
 
     def handle_cms(self, query: Dict[str, str], base_url: str) -> Dict[str, Any]:
         wd = (query.get("wd") or "").strip()
@@ -1217,7 +1241,8 @@ class VodAggregator:
             return cached[1]
 
         top_limit = max(1, int(self.store.get_settings().get("top_fast_limit", 8) or 8))
-        sources = self._healthy_sources(only_site)[:top_limit]
+        all_healthy = self._healthy_sources(only_site)
+        sources = all_healthy[:top_limit]
         if not sources:
             return {"code": 1, "msg": "no sources", "page": 1, "pagecount": 1, "limit": 0, "total": 0, "list": []}
 
@@ -1271,6 +1296,38 @@ class VodAggregator:
                 pass
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
+
+        # Fallback wave: if Top-8 returned <3 hits for a niche/anime query, expand to bench/extra sources!
+        if not only_site and len(all_hits) < 3:
+            used_keys = {s["key"] for s in sources}
+            extra_pool = [s for s in all_healthy[top_limit:] if s["key"] not in used_keys]
+            if len(extra_pool) < 6:
+                for s in self.store.list_sources():
+                    if len(extra_pool) >= 8:
+                        break
+                    if (
+                        s["enabled"]
+                        and not s["is_circuit_open"]
+                        and s["key"] not in used_keys
+                        and s["status"] in ("ready_1080p", "ready_720p", "low_res")
+                        and not (block_adult and is_adult_content(s.get("name", ""), "", s.get("api_url", "")))
+                    ):
+                        extra_pool.append(s)
+                        used_keys.add(s["key"])
+            if extra_pool:
+                epool = ThreadPoolExecutor(max_workers=min(8, len(extra_pool)))
+                try:
+                    efuts = [epool.submit(_search_one, s) for s in extra_pool[:8]]
+                    try:
+                        for f in as_completed(efuts, timeout=1.6):
+                            try:
+                                all_hits.extend(f.result())
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+                finally:
+                    epool.shutdown(wait=False, cancel_futures=True)
 
         all_hits.sort(key=lambda x: (-x["_exact"], -x["_score"]))
         for h in all_hits:

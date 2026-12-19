@@ -288,7 +288,7 @@ class Store:
         now = time.time()
         with self._lock, self._conn() as conn:
             existing = conn.execute(
-                "SELECT key FROM sources WHERE key = ? OR lower(api_url) = lower(?)",
+                "SELECT key FROM sources WHERE key = ? OR rtrim(lower(api_url), '/') = rtrim(lower(?), '/')",
                 (key, api_url),
             ).fetchone()
             if existing:
