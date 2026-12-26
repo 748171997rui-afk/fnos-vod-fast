@@ -40,7 +40,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "top_fast_limit": 15,          # Active Top N fastest sources (default 15)
     "github_max_sources": 100,     # Max sources per GitHub crawl round
     "daily_scan_hour": 2,          # Daily full scan hour (02:00 local time)
-    "probe_timeout_sec": 3.5,      # HTTP probe timeout
+    "probe_timeout_sec": 6.0,      # HTTP probe timeout (6s tolerates evening-peak TLS handshakes)
     "min_speed_kbps": 400,         # v2.4: 400KB/s single-thread floor (1.2MB/s+ with 3-thread /vol2 sliding window)
     "max_seek_ms": 0,              # Optional max seek latency (ms); 0 = rank by seek speed without hard drop
     "min_vod_duration_sec": 90,    # Block fake short VOD clips (<90s)

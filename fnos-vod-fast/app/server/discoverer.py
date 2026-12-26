@@ -43,6 +43,8 @@ _ADULT_KEYWORDS = (
     "快猫", "杏吧", "森林", "鲨鱼", "老鸭", "番号", "肉番", "hentai", "nsfw", "xxx", "erotic",
     "155api", "155资源", "玉兔", "apiyutu", "辣椒", "apilj", "黑料", "heiliao", "吃瓜",
     "jkun", "hsck", "lebo", "乐播", "sezy", "caoliu",
+    "jingpinx", "msnii", "美少女", "桃花资源", "thzy", "小鸡资源", "xiaojizy",
+    "滴滴资源", "didizy", "大地资源", "dadizy", "色猫", "semao",
 )
 _COMMON_REPO_FILES = (
     "LunaTV-config.json", "config.json", "sources.json", "sites.json",
@@ -120,6 +122,10 @@ def _normalize_api_url(url: str) -> str:
     u = url.strip()
     if u.endswith("?ac=list"):
         u = u[: -len("?ac=list")]
+    # Strip non-m3u8 `/from/xxx` filters (e.g. /from/jinyingyun) so direct m3u8 lines are included
+    m = re.search(r"/from/([^/]+)", u, flags=re.IGNORECASE)
+    if m and "m3u8" not in m.group(1).lower():
+        u = re.sub(r"/from/[^/]+", "", u, flags=re.IGNORECASE)
     return u
 
 

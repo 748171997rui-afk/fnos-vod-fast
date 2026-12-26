@@ -44,6 +44,8 @@ _ADULT_CONTENT_KEYWORDS = (
     "黑料", "heiliao", "吃瓜", "jkun", "hsck", "sezy", "caoliu",
     "155api", "155资源", "玉兔", "apiyutu", "辣椒", "apilj", "乐播", "lebo",
     "人妻", "少妇", "熟女", "巨乳", "中出", "潮吹", "无修正", "国产自拍", "日韩无码",
+    "jingpinx", "msnii", "美少女", "桃花资源", "thzy", "小鸡资源", "xiaojizy",
+    "滴滴资源", "didizy", "大地资源", "dadizy", "色猫", "semao",
 )
 
 
@@ -827,18 +829,27 @@ class VodAggregator:
                 )
                 return {"key": source["key"], "deleted": True}
 
-        # Sample up to 3 items that have direct stream URLs
+        # Dispersed sampling (indices 0, 5, 10, 15, 1, 6, ...) avoids newly uploaded transcoding 404s at top of page 1!
+        raw_items = data["list"][:20]
+        ordered_indices: List[int] = []
+        for step_start in (0, 5, 10, 15, 2, 7, 12, 17, 1, 3, 4, 6, 8, 9, 11, 13, 14, 16, 18, 19):
+            if step_start < len(raw_items) and step_start not in ordered_indices:
+                ordered_indices.append(step_start)
+
         best_probe: Optional[ProbeResult] = None
         best_title = ""
         last_err = "未找到可直连测速的 m3u8/mp4 线路"
         probed_count = 0
 
-        for item in data["list"][:12]:
-            if probed_count >= 3:
+        for idx_it in ordered_indices:
+            if probed_count >= 5:
                 break
+            item = raw_items[idx_it]
             if block_adult and is_adult_content(item.get("vod_name", ""), item.get("type_name", "")):
                 continue
             lines = parse_cms_play_lines(item.get("vod_play_from", ""), item.get("vod_play_url", ""))
+            # Prefer m3u8 lines first if a site offers both web-player and m3u8 lines
+            lines.sort(key=lambda pair: (0 if "m3u8" in (pair[0] or "").lower() else 1))
             for _flag, eps in lines:
                 first_url = eps[0][1]
                 if not is_direct_stream_url(first_url):
