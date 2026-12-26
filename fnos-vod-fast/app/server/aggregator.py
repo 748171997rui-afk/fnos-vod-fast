@@ -42,6 +42,8 @@ _ADULT_CONTENT_KEYWORDS = (
     "街拍", "草榴", "香蕉", "黄瓜", "抖阴", "快猫", "杏吧", "番号", "肉番", "中文字幕av",
     "日本av", "国产av", "欧美av", "av解说", "porn", "hentai", "nsfw", "18x", "jav",
     "黑料", "heiliao", "吃瓜", "jkun", "hsck", "sezy", "caoliu",
+    "155api", "155资源", "玉兔", "apiyutu", "辣椒", "apilj", "乐播", "lebo",
+    "人妻", "少妇", "熟女", "巨乳", "中出", "潮吹", "无修正", "国产自拍", "日韩无码",
 )
 
 
@@ -747,6 +749,23 @@ class VodAggregator:
             )
             return self.store.get_source(source["key"]) or {"key": source["key"], "deleted": True}
 
+        # Auto-detect adult/NSFW sites by inspecting sample catalog content (>=30% adult items -> delete!)
+        if block_adult:
+            sample_items = data["list"][:12]
+            adult_hits = sum(
+                1 for it in sample_items if is_adult_content(it.get("vod_name", ""), it.get("type_name", ""))
+            )
+            if len(sample_items) >= 3 and (adult_hits / len(sample_items)) >= 0.30:
+                self.store.record_probe_result(
+                    source["key"],
+                    ok=False,
+                    latency_ms=int((time.time() - t0) * 1000),
+                    error=f"抽样检测到成人站({adult_hits}/{len(sample_items)})已自动删除",
+                    strict_1080p=strict_1080p,
+                    auto_delete_failed=True,
+                )
+                return {"key": source["key"], "deleted": True}
+
         # Sample up to 3 items that have direct stream URLs
         best_probe: Optional[ProbeResult] = None
         best_title = ""
@@ -1252,20 +1271,29 @@ class VodAggregator:
         results: List[Dict[str, Any]] = []
         by_norm: Dict[str, Dict[str, Any]] = {}
 
+        wd_norm = re.sub(r"\W+", "", wd.lower())
+
         def _search_one(src: Dict[str, Any]) -> List[Dict[str, Any]]:
-            data = _cms_request(src["api_url"], {"ac": "detail", "wd": wd}, headers=src.get("headers"), timeout=2.2)
+            data = _cms_request(src["api_url"], {"ac": "detail", "wd": wd}, headers=src.get("headers"), timeout=4.5)
             if not data or not isinstance(data.get("list"), list) or not data["list"]:
-                data = _cms_request(src["api_url"], {"ac": "list", "wd": wd}, headers=src.get("headers"), timeout=1.8)
+                data = _cms_request(src["api_url"], {"ac": "list", "wd": wd}, headers=src.get("headers"), timeout=3.0)
             if not data or not isinstance(data.get("list"), list):
                 return []
             items = []
-            for it in data["list"][:8]:
+            for it in data["list"][:10]:
                 title = (it.get("vod_name") or "").strip()
                 tname = (it.get("type_name") or "").strip()
                 if not title:
                     continue
                 if block_adult and is_adult_content(title, tname):
                     continue
+                # Filter out CMS sites that ignore `wd` and dump unrelated latest videos
+                if len(wd_norm) >= 2:
+                    t_norm = re.sub(r"\W+", "", title.lower())
+                    if wd_norm not in t_norm:
+                        overlap = sum(1 for ch in set(wd_norm) if ch in t_norm)
+                        if overlap < max(2, int(len(set(wd_norm)) * 0.6)):
+                            continue
                 items.append(
                     {
                         "vod_id": self._encode_id(src["key"], it.get("vod_id", ""), title),
@@ -1282,25 +1310,25 @@ class VodAggregator:
         t_start = time.time()
         all_hits: List[Dict[str, Any]] = []
         responded = 0
-        pool = ThreadPoolExecutor(max_workers=min(8, max(1, len(sources))))
+        pool = ThreadPoolExecutor(max_workers=min(10, max(1, len(sources))))
         try:
             futs = [pool.submit(_search_one, s) for s in sources]
             try:
-                # Early-return search: cap wait at 1.8s, or exit early once >=4 sources returned >=6 hits!
-                for f in as_completed(futs, timeout=1.8):
+                # Evening-peak safe timeout (4.2s) with fast early-return when >=3 sources returned >=5 hits!
+                for f in as_completed(futs, timeout=4.2):
                     responded += 1
                     try:
                         all_hits.extend(f.result())
                     except Exception:
                         pass
-                    if responded >= 4 and len(all_hits) >= 6 and (time.time() - t_start) >= 0.7:
+                    if responded >= 3 and len(all_hits) >= 5 and (time.time() - t_start) >= 1.2:
                         break
             except Exception:
                 pass
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
-        # Fallback wave: if Top-8 returned <3 hits for a niche/anime query, expand to bench/extra sources!
+        # Fallback wave: if Top-N returned <3 hits for a niche/anime query, expand to bench/extra sources!
         if not only_site and len(all_hits) < 3:
             used_keys = {s["key"] for s in sources}
             extra_pool = [s for s in all_healthy[top_limit:] if s["key"] not in used_keys]
@@ -1322,7 +1350,7 @@ class VodAggregator:
                 try:
                     efuts = [epool.submit(_search_one, s) for s in extra_pool[:8]]
                     try:
-                        for f in as_completed(efuts, timeout=1.6):
+                        for f in as_completed(efuts, timeout=3.5):
                             try:
                                 all_hits.extend(f.result())
                             except Exception:
@@ -1417,15 +1445,15 @@ class VodAggregator:
                     s0 = src_map[src_key]
                     fetch_futs.append(
                         pool.submit(
-                            lambda: (s0, (_cms_request(s0["api_url"], {"ac": "detail", "ids": vod_id}, headers=s0.get("headers"), timeout=2.5) or {}).get("list"))
+                            lambda: (s0, (_cms_request(s0["api_url"], {"ac": "detail", "ids": vod_id}, headers=s0.get("headers"), timeout=4.0) or {}).get("list"))
                         )
                     )
                 if (not only_site or src_eliminated) and title:
-                    max_cross = 8 if (src_key == "douban" or src_eliminated) else 3
+                    max_cross = 8 if (src_key == "douban" or src_eliminated) else 4
                     other_srcs = [s for s in revive_sources if s["key"] != src_key][:max_cross]
                     for os_src in other_srcs:
                         def _fetch_same(s=os_src):
-                            sd = _cms_request(s["api_url"], {"ac": "detail", "wd": title}, headers=s.get("headers"), timeout=2.2)
+                            sd = _cms_request(s["api_url"], {"ac": "detail", "wd": title}, headers=s.get("headers"), timeout=4.0)
                             if not sd or not isinstance(sd.get("list"), list):
                                 return s, None
                             best = None
@@ -1439,7 +1467,7 @@ class VodAggregator:
                         fetch_futs.append(pool.submit(_fetch_same))
 
                 try:
-                    for f in as_completed(fetch_futs, timeout=2.8):
+                    for f in as_completed(fetch_futs, timeout=4.5):
                         try:
                             s_obj, lst = f.result()
                             if isinstance(lst, list) and lst:
@@ -1468,7 +1496,7 @@ class VodAggregator:
                         fallback_pool.append(s)
                         seen_k.add(s["key"])
                 if fallback_pool:
-                    revived = self._search_candidates_by_title(title, norm_title, fallback_pool, timeout=2.5)
+                    revived = self._search_candidates_by_title(title, norm_title, fallback_pool, timeout=4.0)
                     if revived:
                         candidates.extend(revived)
 
