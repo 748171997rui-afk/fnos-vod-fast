@@ -416,6 +416,27 @@ class TestVodFast(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    def test_discoverer_libretv_storehouse_and_markdown(self):
+        from discoverer import extract_cms_sources_from_config
+
+        # 1. LunaTV / LibreTV api_site dict + storeHouse
+        luna_cfg = json.dumps({
+            "storeHouse": [{"sourceName": "多仓A", "sourceUrl": "https://repo.test/multi.json"}],
+            "api_site": {
+                "ffzy": {"name": "非凡资源", "api": "https://api.ffzyapi.com/api.php/provide/vod/"},
+                "adult_bad": {"name": "155资源", "api": "https://155api.com/api.php/provide/vod/"},
+            },
+        })
+        srcs, subs = extract_cms_sources_from_config(luna_cfg)
+        self.assertEqual(subs, ["https://repo.test/multi.json"])
+        self.assertEqual(len(srcs), 1)
+        self.assertEqual(srcs[0]["key"], "ffzy")
+
+        # 2. Markdown README table regex extraction
+        md = "| 站点 | 接口 |\n| 魔都 | https://www.mdzyapi.com/api.php/provide/vod/ |\n| 1080 | https://api.1080zyku.com/inc/apijson.php |\n"
+        srcs2, _ = extract_cms_sources_from_config(md)
+        self.assertEqual(len(srcs2), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

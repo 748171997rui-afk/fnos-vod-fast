@@ -41,10 +41,20 @@ _ADULT_KEYWORDS = (
     "草榴", "香蕉", "黄瓜", "三级", "情色", "午夜", "理论", "里番", "无码", "有码", "偷拍",
     "自拍", "乱伦", "丝袜", "制服", "激情", "诱惑", "女优", "涩", "黄片", "禁片", "抖阴",
     "快猫", "杏吧", "森林", "鲨鱼", "老鸭", "番号", "肉番", "hentai", "nsfw", "xxx", "erotic",
+    "155api", "155资源", "玉兔", "apiyutu", "辣椒", "apilj", "黑料", "heiliao", "吃瓜",
+    "jkun", "hsck", "lebo", "乐播", "sezy", "caoliu",
 )
 _COMMON_REPO_FILES = (
+    "LunaTV-config.json", "config.json", "sources.json", "sites.json",
     "api.json", "tv.json", "tvbox.json", "m.json", "box.json", "jsm.json",
-    "config.json", "vod.json", "dc.json", "duo.json", "xiaosa/api.json", "fty.json",
+    "vod.json", "dc.json", "duo.json", "xiaosa/api.json", "fty.json", "README.md",
+)
+# Curated open-source pure-CMS (LibreTV / LunaTV / MoonTV / ZY-Player) GitHub config feeds
+_COMMUNITY_CMS_FEEDS = (
+    ("hafrey1", "LunaTV-config", "main", "LunaTV-config.json"),
+    ("hafrey1", "LunaTV-config", "main", "jingjian.json"),
+    ("LibreSpark", "LibreTV", "main", "js/config.js"),
+    ("senshinya", "MoonTV", "main", "config.json"),
 )
 
 
@@ -119,58 +129,74 @@ def _make_source_key(raw_key: str, api_url: str) -> str:
 
 def extract_cms_sources_from_config(text: str) -> Tuple[List[Dict[str, Any]], List[str]]:
     """
-    Parse a TVBox config JSON text.
+    Parse TVBox / LibreTV / MoonTV / LunaTV / ZY-Player configs OR plain Markdown/TXT lists.
     Returns (cms_sources, sub_repo_urls).
-    Only extracts HTTP(S) MacCMS-compatible VOD sources (type 0/1 or /provide/vod/).
+    Only extracts HTTP(S) MacCMS-compatible VOD sources (type 0/1 or /provide/vod/ or /inc/apijson.php).
     """
-    obj = _parse_json_loose(text)
-    if not isinstance(obj, dict):
-        return [], []
-
     sub_urls: List[str] = []
-    if isinstance(obj.get("urls"), list):
-        for entry in obj["urls"]:
-            if isinstance(entry, dict):
-                u = str(entry.get("url") or "").strip()
-                if u.startswith(("http://", "https://")) and not _looks_adult(str(entry.get("name") or ""), u):
-                    sub_urls.append(u)
-
     sources: List[Dict[str, Any]] = []
-    sites = obj.get("sites")
-    if isinstance(sites, list):
-        for s in sites:
-            if not isinstance(s, dict):
-                continue
-            api = str(s.get("api") or s.get("api_url") or "").strip()
-            if not api.startswith(("http://", "https://")):
-                continue
-            stype = s.get("type", 1)
-            # Only keep standard CMS JSON/XML VOD APIs (not jar/csp/js spiders)
-            is_cms = (stype in (0, 1, "0", "1")) or ("provide/vod" in api.lower())
-            if not is_cms:
-                continue
-            if api.lower().endswith((".js", ".py", ".jar", ".html", ".htm")):
-                continue
-            name = str(s.get("name") or "").strip()
-            # Clean decorative emojis/prefixes lightly
-            name = re.sub(r"^[\s\W_]+", "", name) or urlparse(api).netloc
-            if _looks_adult(name, api):
-                continue
-            norm_api = _normalize_api_url(api)
-            key = _make_source_key(str(s.get("key") or ""), norm_api)
-            hdrs = s.get("header") or s.get("headers") or {}
-            if not isinstance(hdrs, dict):
-                hdrs = {}
-            sources.append({"key": key, "name": name[:36], "api_url": norm_api, "headers": hdrs})
+    seen_apis: Set[str] = set()
 
-    # Fallback: regex scan for bare /api.php/provide/vod URLs if JSON had none
+    def _add_source(raw_key: str, raw_name: str, api: str, hdrs: Any = None) -> None:
+        api = (api or "").strip()
+        if not api.startswith(("http://", "https://")):
+            return
+        if api.lower().endswith((".js", ".py", ".jar", ".html", ".htm")):
+            return
+        norm_api = _normalize_api_url(api)
+        norm_key = norm_api.rstrip("/").lower()
+        if norm_key in seen_apis:
+            return
+        name = re.sub(r"^[\s\W_]+", "", (raw_name or "").strip()) or urlparse(norm_api).netloc
+        if _looks_adult(name, norm_api):
+            return
+        seen_apis.add(norm_key)
+        key = _make_source_key(raw_key, norm_api)
+        sources.append({"key": key, "name": name[:36], "api_url": norm_api, "headers": hdrs if isinstance(hdrs, dict) else {}})
+
+    obj = _parse_json_loose(text)
+    if isinstance(obj, dict):
+        # 1. TVBox multi-repo: "urls" and "storeHouse"
+        for multi_field in ("urls", "storeHouse"):
+            arr = obj.get(multi_field)
+            if isinstance(arr, list):
+                for entry in arr:
+                    if isinstance(entry, dict):
+                        u = str(entry.get("url") or entry.get("sourceUrl") or "").strip()
+                        n = str(entry.get("name") or entry.get("sourceName") or "")
+                        if u.startswith(("http://", "https://")) and not _looks_adult(n, u):
+                            sub_urls.append(u)
+
+        # 2. LibreTV / MoonTV / LunaTV format: {"api_site": {"key": {"api": "...", "name": "..."}}}
+        api_site = obj.get("api_site")
+        if isinstance(api_site, dict):
+            for k, v in api_site.items():
+                if isinstance(v, dict):
+                    _add_source(str(k), str(v.get("name") or k), str(v.get("api") or v.get("api_url") or ""), v.get("headers"))
+
+        # 3. TVBox & ZY-Player format: {"sites": [...]} or {"sites": {"data": [...]}}
+        sites = obj.get("sites")
+        if isinstance(sites, dict) and isinstance(sites.get("data"), list):
+            sites = sites["data"]
+        if isinstance(sites, list):
+            for s in sites:
+                if not isinstance(s, dict):
+                    continue
+                api = str(s.get("api") or s.get("api_url") or "").strip()
+                if not api.startswith(("http://", "https://")):
+                    continue
+                stype = s.get("type", 1)
+                low_api = api.lower()
+                is_cms = (stype in (0, 1, "0", "1")) or ("provide/vod" in low_api) or ("apijson.php" in low_api)
+                if not is_cms:
+                    continue
+                _add_source(str(s.get("key") or ""), str(s.get("name") or ""), api, s.get("header") or s.get("headers"))
+
+    # 4. Universal regex fallback for Markdown tables, JS configs, and plain TXT lists
     if not sources:
-        for m in re.findall(r"https?://[^\s\"'<>]+/api\.php/provide/vod/?", text, flags=re.IGNORECASE):
-            norm_api = _normalize_api_url(m)
-            if _looks_adult("", norm_api):
-                continue
-            key = _make_source_key("", norm_api)
-            sources.append({"key": key, "name": urlparse(norm_api).netloc, "api_url": norm_api, "headers": {}})
+        pattern = r"https?://[^\s\"'<>`()\[\],;]+(?:/api\.php/provide/vod(?:/at/json)?/?|/inc/apijson\.php/?)"
+        for m in re.findall(pattern, text or "", flags=re.IGNORECASE):
+            _add_source("", urlparse(m).netloc, m)
 
     return sources, sub_urls
 
@@ -265,19 +291,43 @@ def _fetch_github_raw(owner: str, repo: str, branch: str, path: str) -> Optional
     return None
 
 
-def discover_from_github_recent(days: int = 180, max_repos: int = 30, max_sources: int = 100, page: int = 1) -> Dict[str, Any]:
-    """Search GitHub for TVBox/VOD repos updated within the last `days` days and stop once `max_sources` reached."""
+def discover_from_github_recent(days: int = 180, max_repos: int = 35, max_sources: int = 150, page: int = 1) -> Dict[str, Any]:
+    """Search curated pure-CMS feeds (LunaTV/LibreTV/MoonTV) + GitHub repos updated within `days` days."""
     since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+    discovered: Dict[str, Dict[str, Any]] = {}
+    repos_checked = 0
+
+    # Stage 0: Pull curated open-source pure-CMS config feeds first (high hit-rate, immune to GitHub search rate limit)
+    if page == 1:
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="cms-feeds") as pool:
+            futs = [pool.submit(_fetch_github_raw, o, r, b, p) for o, r, b, p in _COMMUNITY_CMS_FEEDS]
+            for f in as_completed(futs):
+                repos_checked += 1
+                try:
+                    txt = f.result()
+                    if txt:
+                        srcs, _ = extract_cms_sources_from_config(txt)
+                        for s in srcs:
+                            if len(discovered) < max_sources:
+                                discovered.setdefault(s["api_url"].rstrip("/").lower(), s)
+                except Exception:
+                    pass
+
     queries = [
-        f"tvbox pushed:>={since}",
+        f"libretv config pushed:>={since}",
+        f"moontv config pushed:>={since}",
+        f"lunatv config pushed:>={since}",
+        f"zyplayer sites pushed:>={since}",
+        f"provide/vod json pushed:>={since}",
         f"tvbox json vod pushed:>={since}",
-        f"maccms vod api pushed:>={since}",
     ]
     repos: List[Tuple[str, str, str]] = []  # (owner, name, default_branch)
     seen_repos: Set[str] = set()
 
     for q in queries:
-        api = f"https://api.github.com/search/repositories?q={quote(q)}&sort=updated&order=desc&per_page=20&page={max(1, page)}"
+        if len(discovered) >= max_sources or len(repos) >= max_repos:
+            break
+        api = f"https://api.github.com/search/repositories?q={quote(q)}&sort=updated&order=desc&per_page=15&page={max(1, page)}"
         txt = _http_get_text(api, ua=BROWSER_UA, timeout=8.0)
         if not txt:
             continue
@@ -297,16 +347,11 @@ def discover_from_github_recent(days: int = 180, max_repos: int = 30, max_source
                     break
         except Exception:
             continue
-        if len(repos) >= max_repos:
-            break
-
-    discovered: Dict[str, Dict[str, Any]] = {}
-    repos_checked = 0
 
     def _scan_repo(repo_info: Tuple[str, str, str]) -> List[Dict[str, Any]]:
         owner, name, branch = repo_info
         found: List[Dict[str, Any]] = []
-        json_paths: List[str] = []
+        scan_paths: List[str] = []
         listing = _http_get_text(
             f"https://api.github.com/repos/{owner}/{name}/contents",
             ua=BROWSER_UA,
@@ -319,24 +364,25 @@ def discover_from_github_recent(days: int = 180, max_repos: int = 30, max_source
                     for e in entries:
                         if isinstance(e, dict) and e.get("type") == "file":
                             p = str(e.get("path") or "")
-                            if p.lower().endswith(".json") and not p.lower().startswith("package"):
-                                json_paths.append(p)
+                            pl = p.lower()
+                            if (pl.endswith((".json", ".txt")) or pl == "readme.md") and not pl.startswith("package"):
+                                scan_paths.append(p)
             except Exception:
                 pass
-        if not json_paths:
-            json_paths = list(_COMMON_REPO_FILES[:6])
+        if not scan_paths:
+            scan_paths = list(_COMMON_REPO_FILES[:8])
 
-        for p in json_paths[:5]:
+        for p in scan_paths[:6]:
             txt = _fetch_github_raw(owner, name, branch, p)
             if not txt:
                 continue
             srcs, _ = extract_cms_sources_from_config(txt)
             found.extend(srcs)
-            if len(found) >= 40:
+            if len(found) >= 50:
                 break
         return found
 
-    # Process in small batches so we stop immediately once max_sources (100) is reached
+    # Process in small batches so we stop immediately once max_sources is reached
     batch_size = 5
     for idx in range(0, len(repos), batch_size):
         if len(discovered) >= max_sources:
@@ -349,7 +395,7 @@ def discover_from_github_recent(days: int = 180, max_repos: int = 30, max_source
                     for s in f.result():
                         if len(discovered) >= max_sources:
                             break
-                        discovered.setdefault(s["api_url"].lower(), s)
+                        discovered.setdefault(s["api_url"].rstrip("/").lower(), s)
                 except Exception:
                     pass
                 if len(discovered) >= max_sources:

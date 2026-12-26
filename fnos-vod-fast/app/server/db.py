@@ -80,6 +80,28 @@ PRESET_SOURCES = [
     {"key": "rycj", "name": "如意资源", "api_url": "https://cj.rycjapi.com/api.php/provide/vod/"},
     {"key": "jinyingzy", "name": "金鹰点播", "api_url": "https://jinyingzy.com/api.php/provide/vod/"},
     {"key": "guangsuapi", "name": "光速资源", "api_url": "https://api.guangsuapi.com/api.php/provide/vod/"},
+    # v2.3.0 expanded mainstream non-adult CMS pool (rich movie/TV/anime/kids libraries)
+    {"key": "heimuer", "name": "黑木耳资源", "api_url": "https://json02.heimuer.xyz/api.php/provide/vod/"},
+    {"key": "huaweiba", "name": "华为吧资源", "api_url": "https://hw8.live/api.php/provide/vod/"},
+    {"key": "taopian", "name": "淘片资源", "api_url": "https://taopianapi.com/cjapi/sda/vod/json.html"},
+    {"key": "niuniu", "name": "牛牛资源", "api_url": "https://api.niuniuzy.me/api.php/provide/vod/"},
+    {"key": "yaya", "name": "丫丫资源", "api_url": "https://cj.yayazy.net/api.php/provide/vod/"},
+    {"key": "huya", "name": "虎牙资源", "api_url": "https://www.huyaapi.com/api.php/provide/vod/"},
+    {"key": "suoni", "name": "索尼资源", "api_url": "https://suoniapi.com/api.php/provide/vod/"},
+    {"key": "kuaiche", "name": "快车资源", "api_url": "https://caiji.kuaichezy.org/api.php/provide/vod/"},
+    {"key": "shandian", "name": "闪电资源", "api_url": "https://sdzyapi.com/api.php/provide/vod/"},
+    {"key": "qihu", "name": "奇虎资源", "api_url": "https://caiji.qhzyapi.com/api.php/provide/vod/"},
+    {"key": "xinma", "name": "新马资源", "api_url": "https://api.xinlangapi.com/xinlangapi.php/provide/vod/at/json"},
+    {"key": "piaohua", "name": "飘花资源", "api_url": "http://www.ahjshen.com:8090/api.php/provide/vod/"},
+    {"key": "feisu", "name": "飞速资源", "api_url": "https://www.feisuzyapi.com/api.php/provide/vod/"},
+    {"key": "xigua", "name": "西瓜资源", "api_url": "https://caiji.xgzyapi.com/api.php/provide/vod/"},
+    {"key": "kuaikan", "name": "快看资源", "api_url": "https://kuaikan-api.com/api.php/provide/vod/"},
+    {"key": "tiankong", "name": "天空资源", "api_url": "https://api.tiankongapi.com/api.php/provide/vod/"},
+    {"key": "okzy", "name": "OK资源", "api_url": "https://okzyw9.com/api.php/provide/vod/"},
+    {"key": "modu2", "name": "魔都备用", "api_url": "https://caiji.moduapi.cc/api.php/provide/vod/"},
+    {"key": "jisu_json", "name": "极速JSON", "api_url": "https://jszyapi.com/api.php/provide/vod/at/json"},
+    {"key": "dyttzy_tv", "name": "天堂资源", "api_url": "https://dyttzy.tv/api.php/provide/vod/"},
+    {"key": "sanjiu", "name": "39影视", "api_url": "https://www.394tv.com/api.php/provide/vod/"},
 ]
 
 
