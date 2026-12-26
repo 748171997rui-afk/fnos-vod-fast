@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 
 HALF_LIFE_SEC = 30.0 * 24 * 3600
@@ -24,7 +25,7 @@ COOLDOWN_STEP3_SEC = 12 * 3600     # >=6 consecutive fails -> 12h
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "strict_1080p": False,         # True: only >=1080P; False: prefer 1080P, allow fast 720P
-    "auto_delete_failed": True,    # Auto-delete sources that fail stream probing
+    "auto_delete_failed": False,   # v2.4: Demote-only by default (only pure adult/MV junk sites auto-deleted)
     "block_adult": True,           # Filter adult categories, titles, and sources
     "enable_ad_filter": True,      # HLS strong-evidence ad removal
     "enable_m3u8_proxy": True,     # Proxy M3U8 text through NAS for ad removal + warm first segment
@@ -40,11 +41,12 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "github_max_sources": 100,     # Max sources per GitHub crawl round
     "daily_scan_hour": 2,          # Daily full scan hour (02:00 local time)
     "probe_timeout_sec": 3.5,      # HTTP probe timeout
-    "min_speed_kbps": 600,         # Minimum sustained bandwidth (KB/s) for Top 8 qualification
+    "min_speed_kbps": 400,         # v2.4: 400KB/s single-thread floor (1.2MB/s+ with 3-thread /vol2 sliding window)
     "max_seek_ms": 0,              # Optional max seek latency (ms); 0 = rank by seek speed without hard drop
     "min_vod_duration_sec": 90,    # Block fake short VOD clips (<90s)
     "public_base_url": "",         # Optional override e.g. https://tv.rui.kdns.fr
     "access_token": "",            # Optional token to protect Web UI & APIs on public internet
+    "remote_sub_urls": [],         # v2.4: Custom remote TVBox/CMS subscription URLs synced daily
 }
 
 # Built-in curated fast CMS presets (merged all 31 direct CMS sources from Summer-Tv)
@@ -105,6 +107,25 @@ PRESET_SOURCES = [
 ]
 
 
+_MULTI_PART_TLDS = ("com.cn", "net.cn", "org.cn", "gov.cn", "co.uk", "com.hk", "com.tw")
+
+
+def extract_root_domain(api_url: str) -> str:
+    """Extract eTLD+1 root domain (e.g. cj.ffzyapi.com -> ffzyapi.com) for mirror grouping & Top-N dedup."""
+    host = (urlparse((api_url or "").strip()).hostname or "").lower().strip(".")
+    if not host:
+        return ""
+    # IPv4 / localhost stay verbatim
+    if all(ch.isdigit() or ch == "." for ch in host) or "." not in host:
+        return host
+    for tld in _MULTI_PART_TLDS:
+        if host.endswith("." + tld):
+            parts = host[: -(len(tld) + 1)].split(".")
+            return f"{parts[-1]}.{tld}" if parts else host
+    parts = host.split(".")
+    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+
+
 def calc_decay(age_sec: float) -> float:
     if age_sec <= 0:
         return 1.0
@@ -123,19 +144,25 @@ def calc_quality_score(
     avg_speed_kbps: float = 0.0,
     seek_ms: float = 0.0,
     avg_seg_sec: float = 0.0,
+    peak_speed_kbps: float = 0.0,
+    stable_days: float = 0.0,
 ) -> float:
-    """4D score: Bayesian success * TTFB speed + sustained bandwidth (no stutter) + seek responsiveness + 1080P quality."""
+    """5D score: Bayesian success * TTFB + evening-peak-weighted bandwidth + seek + 1080P/720P + long-term stability."""
     rate = (success + 1.0) / (success + fail + 2.0)
     ms = avg_ms if avg_ms > 0 else UNKNOWN_MS
     base = rate / (1.0 + ms / SPEED_SCALE_MS)
 
-    # Bandwidth factor: smooth bonus up to +0.22 for >=3MB/s, penalty if <500KB/s
+    # Evening-peak weighted bandwidth (2x weight for 19:30-23:00 peak speed when measured)
+    eff_speed = avg_speed_kbps
+    if peak_speed_kbps > 0:
+        eff_speed = (peak_speed_kbps * 2.0 + avg_speed_kbps) / 3.0 if avg_speed_kbps > 0 else peak_speed_kbps
+
     bw_adj = 0.0
-    if avg_speed_kbps > 0:
-        if avg_speed_kbps < 500:
+    if eff_speed > 0:
+        if eff_speed < 350:
             bw_adj = -0.12
         else:
-            bw_adj = min(0.22, (math.log2(avg_speed_kbps / 400.0)) * 0.07)
+            bw_adj = min(0.22, (math.log2(eff_speed / 350.0)) * 0.07)
 
     # Seek factor: fast mid-segment seek (<=500ms) + short segment duration (<=6s)
     seek_adj = 0.0
@@ -150,9 +177,12 @@ def calc_quality_score(
     total_q = fhd_cnt + hd_cnt + sd_cnt
     q_adj = 0.0
     if total_q > 0:
-        q_adj = ((fhd_cnt * 1.2 + hd_cnt * 0.2 - sd_cnt * 1.2) / (total_q + 4.0)) * 0.08
+        q_adj = ((fhd_cnt * 1.2 + hd_cnt * 0.35 - sd_cnt * 1.2) / (total_q + 4.0)) * 0.08
 
-    score = max(0.01, base + bw_adj + seek_adj + q_adj)
+    # Long-term stability bonus: up to +0.08 for sources that stay healthy for 7+ days
+    stab_adj = min(0.08, max(0.0, stable_days) * (0.08 / 7.0))
+
+    score = max(0.01, base + bw_adj + seek_adj + q_adj + stab_adj)
     if cool_until > now:
         score *= 0.25
     return round(score, 4)
@@ -243,6 +273,8 @@ class Store:
                 ("avg_speed_kbps", "REAL NOT NULL DEFAULT 0.0"),
                 ("seek_latency_ms", "REAL NOT NULL DEFAULT 0.0"),
                 ("avg_seg_sec", "REAL NOT NULL DEFAULT 0.0"),
+                ("peak_speed_kbps", "REAL NOT NULL DEFAULT 0.0"),
+                ("stable_days", "REAL NOT NULL DEFAULT 0.0"),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE sources ADD COLUMN {col_name} {col_def}")
@@ -296,7 +328,10 @@ class Store:
                 avg_speed_kbps=d.get("avg_speed_kbps") or 0.0,
                 seek_ms=d.get("seek_latency_ms") or 0.0,
                 avg_seg_sec=d.get("avg_seg_sec") or 0.0,
+                peak_speed_kbps=d.get("peak_speed_kbps") or 0.0,
+                stable_days=d.get("stable_days") or 0.0,
             )
+            d["root_domain"] = extract_root_domain(d.get("api_url") or "")
             d["is_circuit_open"] = d["cool_until"] > now
             d["cool_remaining_sec"] = max(0, int(d["cool_until"] - now))
             try:
@@ -413,6 +448,8 @@ class Store:
         speed_kbps: float = 0.0,
         seek_latency_ms: int = 0,
         avg_seg_sec: float = 0.0,
+        force_delete: bool = False,
+        is_peak_hour: bool = False,
     ) -> None:
         now = time.time()
         with self._lock, self._conn() as conn:
@@ -426,6 +463,8 @@ class Store:
             avg_spd = row["avg_speed_kbps"] if "avg_speed_kbps" in row.keys() else 0.0
             avg_seek = row["seek_latency_ms"] if "seek_latency_ms" in row.keys() else 0.0
             seg_sec = row["avg_seg_sec"] if "avg_seg_sec" in row.keys() else 0.0
+            peak_spd = row["peak_speed_kbps"] if "peak_speed_kbps" in row.keys() else 0.0
+            stable_d = row["stable_days"] if "stable_days" in row.keys() else 0.0
             fhd = row["fhd_count"]
             hd = row["hd_count"]
             sd = row["sd_count"]
@@ -441,10 +480,18 @@ class Store:
                     avg_ms = latency_ms if avg_ms <= 0 else (avg_ms * 0.7 + latency_ms * 0.3)
                 if speed_kbps > 0:
                     avg_spd = speed_kbps if avg_spd <= 0 else (avg_spd * 0.6 + speed_kbps * 0.4)
+                    if is_peak_hour:
+                        peak_spd = speed_kbps if peak_spd <= 0 else (peak_spd * 0.5 + speed_kbps * 0.5)
                 if seek_latency_ms > 0:
                     avg_seek = seek_latency_ms if avg_seek <= 0 else (avg_seek * 0.6 + seek_latency_ms * 0.4)
                 if avg_seg_sec > 0:
                     seg_sec = avg_seg_sec
+                # Accumulate stability days (cap increment per check at 1.0 day)
+                if row["last_checked_at"] > 0:
+                    delta_days = min(1.0, max(0.05, (now - row["last_checked_at"]) / 86400.0))
+                    stable_d = min(30.0, stable_d + delta_days)
+                else:
+                    stable_d = max(stable_d, 0.2)
                 if tier in ("1080P", "4K"):
                     fhd += 1
                     status = "ready_1080p"
@@ -459,6 +506,7 @@ class Store:
             else:
                 f_val += 1.0
                 cf += 1
+                stable_d = max(0.0, stable_d * 0.5)
                 if cf >= 6:
                     cool_until = now + COOLDOWN_STEP3_SEC
                 elif cf >= 4:
@@ -467,7 +515,7 @@ class Store:
                     cool_until = now + COOLDOWN_STEP1_SEC
                 status = "circuit_open" if cool_until > now else "failed"
 
-            if not ok and auto_delete_failed:
+            if not ok and (force_delete or auto_delete_failed):
                 conn.execute("DELETE FROM sources WHERE key=?", (source_key,))
                 conn.execute(
                     """
@@ -488,7 +536,8 @@ class Store:
                     fhd_count=?, hd_count=?, sd_count=?, consecutive_fails=?, cool_until=?,
                     last_stat_at=?, last_checked_at=?, last_resolution=?, last_tier=?,
                     last_error=?, sample_title=?, ads_removed_total=?,
-                    avg_speed_kbps=?, seek_latency_ms=?, avg_seg_sec=?
+                    avg_speed_kbps=?, seek_latency_ms=?, avg_seg_sec=?,
+                    peak_speed_kbps=?, stable_days=?
                 WHERE key=?
                 """,
                 (
@@ -511,6 +560,8 @@ class Store:
                     avg_spd,
                     avg_seek,
                     seg_sec,
+                    peak_spd,
+                    stable_d,
                     source_key,
                 ),
             )

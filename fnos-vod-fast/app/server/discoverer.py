@@ -108,7 +108,12 @@ def _parse_json_loose(text: str) -> Optional[Any]:
 
 def _looks_adult(name: str, url: str) -> bool:
     low = f"{name} {url}".lower()
-    return any(kw in low for kw in _ADULT_KEYWORDS)
+    if any(kw in low for kw in _ADULT_KEYWORDS):
+        return True
+    # Also skip pure MV / music non-VOD junk sites during discovery
+    if any(jk in low for jk in ("明星mv", "明星┃mv", "mv_vod", "音乐mv", "music_mv", "ktv_vod")):
+        return True
+    return False
 
 
 def _normalize_api_url(url: str) -> str:
@@ -406,5 +411,37 @@ def discover_from_github_recent(days: int = 180, max_repos: int = 35, max_source
         "since": since,
         "repos_checked": repos_checked,
         "capped": len(discovered) >= max_sources,
+        "sources": list(discovered.values())[:max_sources],
+    }
+
+
+def discover_from_remote_urls(urls: List[str], include_community_feeds: bool = True, max_sources: int = 150) -> Dict[str, Any]:
+    """v2.4: Sync sources from curated community pure-CMS feeds + user-configured remote subscription URLs."""
+    discovered: Dict[str, Dict[str, Any]] = {}
+    clean_urls = [str(u).strip() for u in (urls or []) if str(u).strip().startswith(("http://", "https://"))]
+
+    if include_community_feeds:
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="sync-feeds") as pool:
+            futs = [pool.submit(_fetch_github_raw, o, r, b, p) for o, r, b, p in _COMMUNITY_CMS_FEEDS]
+            for f in as_completed(futs):
+                try:
+                    txt = f.result()
+                    if txt:
+                        srcs, _ = extract_cms_sources_from_config(txt)
+                        for s in srcs:
+                            if len(discovered) < max_sources:
+                                discovered.setdefault(s["api_url"].rstrip("/").lower(), s)
+                except Exception:
+                    pass
+
+    if clean_urls:
+        custom_srcs = _fetch_configs_batch(clean_urls, max_configs=len(clean_urls), follow_multi=True)
+        for s in custom_srcs:
+            if len(discovered) < max_sources:
+                discovered.setdefault(s["api_url"].rstrip("/").lower(), s)
+
+    return {
+        "ok": True,
+        "custom_urls": len(clean_urls),
         "sources": list(discovered.values())[:max_sources],
     }

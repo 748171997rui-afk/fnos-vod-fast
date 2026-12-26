@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from aggregator import VodAggregator
-from db import PRESET_SOURCES, Store
+from db import PRESET_SOURCES, Store, extract_root_domain
 from disk_cache import LanStreamAccelerator
 from hls_filter import filter_playlist, is_master_playlist, select_best_variant
 from stream_probe import http_fetch_bytes, probe_url
@@ -389,6 +389,11 @@ def make_handler(ctx: AppContext):
                 self._send_json({"ok": True, "discovering": True, "mode": mode})
                 return
 
+            if path == "/api/discover/sync-subs":
+                threading.Thread(target=ctx.aggregator.sync_remote_subscriptions, daemon=True).start()
+                self._send_json({"ok": True, "started": True})
+                return
+
             if path == "/api/sources/prune-failed":
                 removed = ctx.store.delete_failed_sources()
                 self._send_json({"ok": True, "removed": removed})
@@ -495,11 +500,14 @@ def make_handler(ctx: AppContext):
             tok = (settings.get("access_token") or "").strip()
             tok_q = f"?token={tok}" if tok else ""
             top_n = max(1, int(settings.get("top_fast_limit", 15) or 15))
-            ok_statuses = ("ready_1080p",) if settings.get("strict_1080p", True) else ("ready_1080p", "ready_720p")
+            ok_statuses = ("ready_1080p",) if settings.get("strict_1080p", False) else ("ready_1080p", "ready_720p")
             ready_rank = 0
             bench_cnt = 0
+            seen_top_roots = set()
             for s in sources:
-                if s["enabled"] and s["status"] in ok_statuses and not s["is_circuit_open"]:
+                rd = extract_root_domain(s.get("api_url", "")) or s["key"]
+                if s["enabled"] and s["status"] in ok_statuses and not s["is_circuit_open"] and rd not in seen_top_roots:
+                    seen_top_roots.add(rd)
                     ready_rank += 1
                     if ready_rank <= top_n:
                         s["league_role"] = "top"
@@ -509,9 +517,9 @@ def make_handler(ctx: AppContext):
                         s["league_rank"] = ready_rank
                         bench_cnt += 1
                 else:
-                    s["league_role"] = "bench" if s["status"] == "pending" else "other"
+                    s["league_role"] = "bench" if s["status"] in ("pending", "ready_1080p", "ready_720p") else "other"
                     s["league_rank"] = 0
-                    if s["status"] == "pending":
+                    if s["status"] in ("pending", "ready_1080p", "ready_720p"):
                         bench_cnt += 1
 
             ready_1080p = ready_rank

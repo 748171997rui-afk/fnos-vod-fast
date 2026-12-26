@@ -217,10 +217,17 @@
         <button class="secondary" onclick="triggerNightlyCache()">🌙 立即预存热片</button>
         <button class="danger" onclick="clearDiskCache()">清空磁盘缓存</button>
       </div>
-      <div class="row-form" style="margin-bottom:0">
+      <div class="row-form" style="margin-bottom:8px">
         <input type="text" id="inPublicBase" placeholder="可选：外网固定域名（留空则自动适配内网IP与CF Tunnel域名）" style="flex:1;min-width:240px" />
         <input type="text" id="inAccessToken" placeholder="可选：外网访问密钥 Token（留空不鉴权）" style="width:240px" />
         <button class="secondary" onclick="saveSettings()">保存外网配置</button>
+      </div>
+      <div class="row-form" style="margin-bottom:0;align-items:flex-start">
+        <textarea id="inRemoteSubs" placeholder="可选：每日凌晨自动同步的远程 TVBox/CMS 订阅 URL（每行一条，已内置 LunaTV/LibreTV/MoonTV 社区清单）" style="flex:1;min-height:54px"></textarea>
+        <div style="display:flex;flex-direction:column;gap:6px">
+          <button class="secondary" onclick="saveSettings()">保存订阅列表</button>
+          <button class="primary" onclick="syncRemoteSubs()">🔄 立即同步远程订阅</button>
+        </div>
       </div>
     </div>
 
@@ -400,6 +407,10 @@
       if (document.activeElement !== seekEl) seekEl.value = d.settings.max_seek_ms ?? 0;
       const gbEl = document.getElementById('inCacheGb');
       if (document.activeElement !== gbEl) gbEl.value = d.settings.disk_cache_gb ?? 10;
+      const subEl = document.getElementById('inRemoteSubs');
+      if (subEl && document.activeElement !== subEl) {
+        subEl.value = Array.isArray(d.settings.remote_sub_urls) ? d.settings.remote_sub_urls.join('\n') : '';
+      }
 
       const dc = d.stats.disk_cache || {};
       const dcMb = ((dc.used_bytes || 0) / 1024 / 1024).toFixed(1);
@@ -491,6 +502,7 @@
           min_speed_kbps: Math.max(0, parseInt(document.getElementById('inMinSpeed').value || '0', 10)),
           max_seek_ms: Math.max(0, parseInt(document.getElementById('inMaxSeek').value || '0', 10)),
           disk_cache_gb: Math.max(1, parseInt(document.getElementById('inCacheGb').value || '10', 10)),
+          remote_sub_urls: (document.getElementById('inRemoteSubs')?.value || '').split('\n').map(x => x.trim()).filter(Boolean),
         })
       });
       const newTok = document.getElementById('inAccessToken').value.trim();
@@ -588,6 +600,12 @@
       await api('/api/cache/prewarm-movies', { method: 'POST', body: '{}' });
       toast('已启动后台豆瓣热片全片预存任务，请查看下方实时日志');
       setTimeout(loadDashboard, 1200);
+    }
+
+    async function syncRemoteSubs() {
+      await api('/api/discover/sync-subs', { method: 'POST', body: '{}' });
+      toast('已启动远程订阅清单同步，新增源将自动入池参与筛选');
+      setTimeout(loadDashboard, 1500);
     }
 
     async function runProbeLab() {

@@ -24,12 +24,12 @@ import re
 import ssl
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlencode, urljoin, urlparse
 from urllib.request import Request, urlopen
 
-from db import PRESET_SOURCES, Store
-from discoverer import discover_from_github_recent, discover_from_zoo
+from db import PRESET_SOURCES, Store, extract_root_domain
+from discoverer import discover_from_github_recent, discover_from_remote_urls, discover_from_zoo
 from douban import douban_classes, fetch_douban_page
 from hls_filter import filter_playlist, is_master_playlist, select_best_variant
 from stream_probe import DEFAULT_UA, ProbeResult, http_fetch_bytes, is_direct_stream_url, is_hls_url, probe_url
@@ -45,6 +45,20 @@ _ADULT_CONTENT_KEYWORDS = (
     "155api", "155资源", "玉兔", "apiyutu", "辣椒", "apilj", "乐播", "lebo",
     "人妻", "少妇", "熟女", "巨乳", "中出", "潮吹", "无修正", "国产自拍", "日韩无码",
 )
+
+
+_JUNK_SITE_KEYWORDS = ("明星mv", "明星┃mv", "mv_vod", "音乐mv", "music_mv", "ktv_vod")
+
+
+def is_junk_non_vod_site(name: str = "", url: str = "") -> bool:
+    low = re.sub(r"\s+", "", f"{name} {url}".lower())
+    return any(jk in low for jk in _JUNK_SITE_KEYWORDS)
+
+
+def _is_evening_peak_now() -> bool:
+    now = datetime.now()
+    hm = now.hour * 60 + now.minute
+    return (19 * 60 + 30) <= hm <= (23 * 60)
 
 
 def is_adult_content(title: str = "", type_name: str = "", url: str = "") -> bool:
@@ -507,9 +521,37 @@ class VodAggregator:
                 if kind == "nightly_cache":
                     self.prewarm_douban_movies_to_disk()
                 else:
+                    if kind == "full":
+                        self.sync_remote_subscriptions()
                     self.recheck_top_and_promote()
             except Exception as exc:
                 self.store.add_log("scheduler", "定时巡检", "failed", f"定时巡检异常: {exc}")
+
+    def sync_remote_subscriptions(self) -> Dict[str, Any]:
+        """v2.4: Daily/manual sync from curated community pure-CMS feeds + user custom remote_sub_urls."""
+        settings = self.store.get_settings()
+        custom_urls = settings.get("remote_sub_urls") or []
+        if isinstance(custom_urls, str):
+            custom_urls = [ln.strip() for ln in custom_urls.splitlines() if ln.strip()]
+        res = discover_from_remote_urls(custom_urls, include_community_feeds=True, max_sources=150)
+        existing_urls = {s["api_url"].strip().rstrip("/").lower() for s in self.store.list_sources()}
+        added = 0
+        for s in res.get("sources") or []:
+            if is_adult_content(s.get("name", ""), "", s.get("api_url", "")) or is_junk_non_vod_site(s.get("name", ""), s.get("api_url", "")):
+                continue
+            norm_u = (s.get("api_url") or "").strip().rstrip("/").lower()
+            if not norm_u or norm_u in existing_urls:
+                continue
+            existing_urls.add(norm_u)
+            self.store.upsert_source(s["key"], s["name"], s["api_url"], s.get("headers") or {})
+            added += 1
+        self.store.add_log(
+            "discover",
+            "远程订阅同步",
+            "ready_1080p" if added > 0 else "info",
+            f"远程订阅同步完成（自定义 {len(custom_urls)} 条 + 社区纯CMS清单）：新增 {added} 个不重复候补源",
+        )
+        return {"ok": True, "added": added, "custom_urls": len(custom_urls)}
 
     def fill_pool_to_100(self, target_pool: int = 100) -> int:
         """
@@ -654,21 +696,33 @@ class VodAggregator:
                         except Exception:
                             pass
 
-            # Step 2: Promote from bench until we have `top_n` verified passing active sources
-            # Up to 3 refill rounds if bench runs dry
+            # Step 2: Promote from bench until we have `top_n` distinct-domain verified passing active sources
             for refill_round in range(3):
                 while True:
                     cur_ready = [s for s in self.store.list_sources() if s["enabled"] and s["status"] in ok_statuses]
-                    verified_active = [s for s in cur_ready if s["key"] in tested_keys]
+                    seen_roots = set()
+                    verified_active = []
+                    for s in cur_ready:
+                        if s["key"] not in tested_keys:
+                            continue
+                        rd = extract_root_domain(s.get("api_url", "")) or s["key"]
+                        if rd not in seen_roots:
+                            seen_roots.add(rd)
+                            verified_active.append(s)
                     if len(verified_active) >= top_n:
                         break
 
-                    # Pick untested bench candidates: existing ready bench first, then pending/low_res
+                    # Pick untested bench candidates (including cooled-down failed/low_res so recovered hubs return!)
                     bench = [
                         s for s in self.store.list_sources()
-                        if s["enabled"] and s["key"] not in tested_keys
+                        if s["enabled"] and not s["is_circuit_open"] and s["key"] not in tested_keys
                     ]
-                    bench.sort(key=lambda s: (0 if s["status"] in ok_statuses else (1 if s["status"] == "pending" else 2), -s["score"]))
+                    bench.sort(
+                        key=lambda s: (
+                            0 if s["status"] in ok_statuses else (1 if s["status"] == "pending" else 2),
+                            -s["score"],
+                        )
+                    )
                     if not bench:
                         break
 
@@ -686,10 +740,10 @@ class VodAggregator:
                             except Exception:
                                 pass
 
-                # Check if Top N is now full
+                # Check if Top N distinct-domain hubs are now full
                 cur_ready = [s for s in self.store.list_sources() if s["enabled"] and s["status"] in ok_statuses]
-                verified_active = [s for s in cur_ready if s["key"] in tested_keys]
-                if len(verified_active) >= top_n or refill_round >= 2:
+                seen_roots = {extract_root_domain(s.get("api_url", "")) or s["key"] for s in cur_ready if s["key"] in tested_keys}
+                if len(seen_roots) >= top_n or refill_round >= 2:
                     break
 
                 # Bench ran dry and still < top_n -> auto crawl more sources!
@@ -728,17 +782,23 @@ class VodAggregator:
                 latency_ms=0,
                 error="命中成人源关键词已拦截",
                 strict_1080p=strict_1080p,
-                auto_delete_failed=True,
+                force_delete=True,
+            )
+            return {"key": source["key"], "deleted": True}
+
+        if is_junk_non_vod_site(source.get("name", ""), source.get("api_url", "")):
+            self.store.record_probe_result(
+                source["key"],
+                ok=False,
+                latency_ms=0,
+                error="非影视纯MV杂站已自动剔除",
+                strict_1080p=strict_1080p,
+                force_delete=True,
             )
             return {"key": source["key"], "deleted": True}
 
         t0 = time.time()
-        data = _cms_request(
-            source["api_url"],
-            {"ac": "detail", "pg": 1},
-            headers=source.get("headers"),
-            timeout=max(timeout, 4.5),
-        )
+        data = self._cms_request_with_mirrors(source, {"ac": "detail", "pg": 1}, timeout=max(timeout, 4.5))
         if not data or not isinstance(data.get("list"), list) or not data["list"]:
             self.store.record_probe_result(
                 source["key"],
@@ -750,7 +810,7 @@ class VodAggregator:
             )
             return self.store.get_source(source["key"]) or {"key": source["key"], "deleted": True}
 
-        # Auto-detect adult/NSFW sites by inspecting sample catalog content (>=30% adult items -> delete!)
+        # Auto-detect adult/NSFW sites by inspecting sample catalog content (>=30% adult items -> force delete!)
         if block_adult:
             sample_items = data["list"][:12]
             adult_hits = sum(
@@ -763,7 +823,7 @@ class VodAggregator:
                     latency_ms=int((time.time() - t0) * 1000),
                     error=f"抽样检测到成人站({adult_hits}/{len(sample_items)})已自动删除",
                     strict_1080p=strict_1080p,
-                    auto_delete_failed=True,
+                    force_delete=True,
                 )
                 return {"key": source["key"], "deleted": True}
 
@@ -826,6 +886,7 @@ class VodAggregator:
                 speed_kbps=best_probe.speed_kbps,
                 seek_latency_ms=best_probe.seek_latency_ms,
                 avg_seg_sec=best_probe.avg_seg_sec,
+                is_peak_hour=_is_evening_peak_now(),
             )
         else:
             is_threshold_only = ("带宽不足" in last_err) or ("拖条延迟过高" in last_err)
@@ -1058,15 +1119,22 @@ class VodAggregator:
         ]
 
         added_single = 0
+        seen_roots: Set[str] = set()
         for s in self.store.list_sources():
             if added_single >= top_limit:
                 break
             if not s["enabled"] or s["is_circuit_open"]:
                 continue
+            if is_junk_non_vod_site(s.get("name", ""), s.get("api_url", "")):
+                continue
             if strict_1080p and s["status"] not in ("ready_1080p",):
                 continue
             if not strict_1080p and s["status"] not in ("ready_1080p", "ready_720p"):
                 continue
+            rd = extract_root_domain(s.get("api_url", "")) or s["key"]
+            if rd in seen_roots:
+                continue
+            seen_roots.add(rd)
             tag = "1080P" if s["last_tier"] in ("1080P", "4K") else s["last_tier"]
             spd = float(s.get("avg_speed_kbps") or 0)
             spd_tag = f"{spd/1024:.1f}MB/s" if spd >= 1024 else (f"{int(spd)}KB/s" if spd > 0 else f"{int(s['avg_latency_ms'] or 0)}ms")
@@ -1106,6 +1174,32 @@ class VodAggregator:
         except Exception:
             return None
 
+    def _cms_request_with_mirrors(self, source: Dict[str, Any], params: Dict[str, Any], timeout: float = 4.0) -> Optional[Dict[str, Any]]:
+        """v2.4: Try primary source URL first; on failure automatically retry same-root-domain mirror URLs in DB."""
+        data = _cms_request(source["api_url"], params, headers=source.get("headers"), timeout=timeout)
+        if data and isinstance(data.get("list"), list):
+            return data
+        rd = extract_root_domain(source.get("api_url", ""))
+        if not rd:
+            return data
+        primary_norm = (source.get("api_url") or "").strip().rstrip("/").lower()
+        tried = {primary_norm}
+        for other in self.store.list_sources():
+            if not other["enabled"]:
+                continue
+            if extract_root_domain(other.get("api_url", "")) != rd:
+                continue
+            alt_norm = (other.get("api_url") or "").strip().rstrip("/").lower()
+            if alt_norm in tried:
+                continue
+            tried.add(alt_norm)
+            alt_data = _cms_request(other["api_url"], params, headers=other.get("headers"), timeout=min(timeout, 3.0))
+            if alt_data and isinstance(alt_data.get("list"), list) and alt_data["list"]:
+                return alt_data
+            if len(tried) >= 3:
+                break
+        return data
+
     def _healthy_sources(self, only_site: str = "") -> List[Dict[str, Any]]:
         sources = self.store.list_sources()
         if only_site:
@@ -1114,21 +1208,23 @@ class VodAggregator:
                 return matched
             # v2.2.4: If the requested single-site was eliminated/deleted, fall back to healthy pool instead of blank page!
         settings = self.store.get_settings()
-        strict_1080p = bool(settings.get("strict_1080p", True))
+        strict_1080p = bool(settings.get("strict_1080p", False))
         block_adult = bool(settings.get("block_adult", True))
 
-        # Deduplicate by normalized API URL (ignore trailing slash) and block adult/gossip sources
-        seen_urls = set()
+        # v2.4: Deduplicate by root domain (eTLD+1) so Top-N are N distinct hubs; block adult & pure MV junk sites
+        seen_roots = set()
         clean: List[Dict[str, Any]] = []
         for s in sources:
             if not s["enabled"] or s["is_circuit_open"]:
                 continue
             if block_adult and is_adult_content(s.get("name", ""), "", s.get("api_url", "")):
                 continue
-            norm_u = (s.get("api_url") or "").strip().rstrip("/").lower()
-            if norm_u in seen_urls:
+            if is_junk_non_vod_site(s.get("name", ""), s.get("api_url", "")):
                 continue
-            seen_urls.add(norm_u)
+            rd = extract_root_domain(s.get("api_url", "")) or (s.get("api_url") or "").strip().rstrip("/").lower()
+            if rd in seen_roots:
+                continue
+            seen_roots.add(rd)
             clean.append(s)
 
         if strict_1080p:

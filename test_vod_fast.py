@@ -437,6 +437,59 @@ class TestVodFast(unittest.TestCase):
         srcs2, _ = extract_cms_sources_from_config(md)
         self.assertEqual(len(srcs2), 2)
 
+    def test_v24_demote_only_root_dedup_and_mirror_failover(self):
+        import aggregator as agg_mod
+        from db import calc_quality_score, extract_root_domain
+
+        self.assertEqual(extract_root_domain("https://cj.ffzyapi.com/api.php/provide/vod/"), "ffzyapi.com")
+        self.assertEqual(extract_root_domain("https://api.ffzyapi.com/api.php/provide/vod/"), "ffzyapi.com")
+
+        # Evening-peak weighted stability score: steady evening source beats daytime-only burst
+        now = time.time()
+        sc_steady = calc_quality_score(10, 0, 200, 10, 0, 0, 0, now, avg_speed_kbps=1200, peak_speed_kbps=1200, stable_days=7.0)
+        sc_burst = calc_quality_score(10, 0, 200, 10, 0, 0, 0, now, avg_speed_kbps=1800, peak_speed_kbps=250, stable_days=0.1)
+        self.assertGreater(sc_steady, sc_burst)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            store.upsert_source("ff1", "非凡1", "https://api.ffzyapi.com/api.php/provide/vod/")
+            store.upsert_source("ff2", "非凡2", "https://cj.ffzyapi.com/api.php/provide/vod/")
+            store.upsert_source("mv1", "明星┃MV", "https://mv.test/api.php/provide/vod/")
+            store.record_probe_result("ff1", True, 120, "1080P", "1920x1080", "H.264", speed_kbps=2000.0, is_peak_hour=True)
+            store.record_probe_result("ff2", True, 150, "1080P", "1920x1080", "H.264", speed_kbps=1500.0)
+
+            # 1. Demote-only: normal source failure keeps record in DB when auto_delete_failed=False
+            store.record_probe_result("ff2", False, 3000, error="slow", auto_delete_failed=False)
+            self.assertIsNotNone(store.get_source("ff2"))
+
+            # 2. Pure MV junk site is force-deleted during probe
+            agg = agg_mod.VodAggregator(store)
+            agg.stop_scheduler()
+            agg.probe_single_source(store.get_source("mv1"))
+            self.assertIsNone(store.get_source("mv1"))
+
+            # 3. Root-domain dedup: ff1 and ff2 share ffzyapi.com -> only 1 slot in healthy/tvbox
+            store.record_probe_result("ff2", True, 150, "1080P", "1920x1080", "H.264", speed_kbps=1500.0)
+            healthy = agg._healthy_sources("")
+            self.assertEqual(len(healthy), 1)
+            self.assertEqual(healthy[0]["key"], "ff1")
+
+            # 4. Same-domain mirror failover: ff1 primary fails -> transparently falls back to ff2 mirror
+            orig_req = agg_mod._cms_request
+
+            def _fake_mirror(api_url, params, headers=None, timeout=3.0):
+                if "cj.ffzyapi.com" in api_url:
+                    return {"list": [{"vod_id": "1", "vod_name": "测试镜"}]}
+                return None
+
+            agg_mod._cms_request = _fake_mirror
+            try:
+                res = agg._cms_request_with_mirrors(store.get_source("ff1"), {"ac": "detail", "pg": 1}, timeout=2.0)
+                self.assertIsNotNone(res)
+                self.assertEqual(res["list"][0]["vod_name"], "测试镜")
+            finally:
+                agg_mod._cms_request = orig_req
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
