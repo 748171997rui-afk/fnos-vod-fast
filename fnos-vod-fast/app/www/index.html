@@ -52,12 +52,15 @@
     button.danger { background: rgba(244, 63, 94, 0.12); border-color: rgba(244, 63, 94, 0.35); color: #fda4af; }
     button:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
 
-    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; margin-bottom: 18px; }
     .stat-card {
       background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
     }
     .stat-card .label { font-size: 12px; color: var(--muted); }
-    .stat-card .val { font-size: 26px; font-weight: 800; margin-top: 6px; }
+    .stat-card .val { font-size: 24px; font-weight: 800; margin-top: 6px; }
+    .stat-card .sub { font-size: 11px; color: var(--muted); margin-top: 6px; }
+    .cache-bar { height: 6px; background: rgba(255,255,255,0.08); border-radius: 999px; overflow: hidden; margin-top: 8px; }
+    .cache-bar-fill { height: 100%; background: linear-gradient(90deg, #34d399, #38bdf8); width: 0%; transition: width .3s; }
     .c-accent { color: var(--accent); }
     .c-green { color: var(--green); }
     .c-red { color: var(--red); }
@@ -140,10 +143,16 @@
     </header>
 
     <div class="grid-4">
-      <div class="stat-card"><div class="label">🏆 主力真 1080P 极速源</div><div class="val c-green" id="st1080">0 / 8</div></div>
+      <div class="stat-card"><div class="label">🏆 主力极速源 (1080P/720P)</div><div class="val c-green" id="st1080">0 / 15</div></div>
       <div class="stat-card"><div class="label">⏳ 候补梯队源</div><div class="val c-blue" id="stBench">0</div></div>
       <div class="stat-card"><div class="label">总源池</div><div class="val" id="stTotal">0</div></div>
       <div class="stat-card"><div class="label">累计切除广告切片</div><div class="val c-accent" id="stAds">0</div></div>
+      <div class="stat-card">
+        <div class="label">💾 紫盘已缓存空间 (/vol2)</div>
+        <div class="val c-green" id="stDiskSpace">0 MB / 30 GB</div>
+        <div class="cache-bar"><div class="cache-bar-fill" id="stDiskBar"></div></div>
+        <div class="sub" id="stDiskSub">0 部 · 0 片 · 命中率 0%</div>
+      </div>
     </div>
 
     <div class="card">
@@ -413,9 +422,20 @@
       }
 
       const dc = d.stats.disk_cache || {};
-      const dcMb = ((dc.used_bytes || 0) / 1024 / 1024).toFixed(1);
-      const dcMaxGb = ((dc.max_bytes || 0) / 1024 / 1024 / 1024).toFixed(0);
-      const cacheInfo = `紫盘缓存 ${dcMb}MB/${dcMaxGb}GB (${dc.cached_segments || 0}片 · 命中率${dc.hit_rate_pct || 0}%)`;
+      const usedBytes = dc.used_bytes || 0;
+      const maxBytes = dc.max_bytes || (30 * 1024 * 1024 * 1024);
+      const usedStr = usedBytes >= 1024 * 1024 * 1024
+        ? (usedBytes / 1024 / 1024 / 1024).toFixed(2) + ' GB'
+        : (usedBytes / 1024 / 1024).toFixed(1) + ' MB';
+      const maxGbStr = (maxBytes / 1024 / 1024 / 1024).toFixed(0) + ' GB';
+      const pct = Math.min(100, Math.round((usedBytes / Math.max(1, maxBytes)) * 100));
+      const diskSpaceEl = document.getElementById('stDiskSpace');
+      if (diskSpaceEl) diskSpaceEl.textContent = `${usedStr} / ${maxGbStr}`;
+      const diskBarEl = document.getElementById('stDiskBar');
+      if (diskBarEl) diskBarEl.style.width = `${pct}%`;
+      const diskSubEl = document.getElementById('stDiskSub');
+      if (diskSubEl) diskSubEl.textContent = `${dc.cached_streams || 0} 部 · ${dc.cached_segments || 0} 片 · 命中率 ${dc.hit_rate_pct || 0}% (${pct}%)`;
+      const cacheInfo = `紫盘缓存 ${usedStr}/${maxGbStr} (${dc.cached_segments || 0}片 · 命中率${dc.hit_rate_pct || 0}%)`;
       const scanEl = document.getElementById('scanBadge');
       if (d.scanning) {
         scanEl.textContent = '🔄 ' + (d.discover_message || '正在后台并发筛选测速中...');
