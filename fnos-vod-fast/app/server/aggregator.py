@@ -1400,6 +1400,14 @@ class VodAggregator:
                         "type_name": tname,
                         "_score": src["score"],
                         "_exact": 1 if title.lower() == wd.lower() else 0,
+                        "_mem": (
+                            re.sub(r"\W+", "", title.lower()),
+                            src["key"],
+                            title,
+                            src.get("name", src["key"]),
+                            src["api_url"],
+                            str(it.get("vod_id", "")),
+                        ),
                     }
                 )
             return items
@@ -1425,10 +1433,42 @@ class VodAggregator:
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
-        # Fallback wave: if Top-N returned <3 hits for a niche/anime query, expand to bench/extra sources!
+        # Fallback wave: if Top-N returned <3 hits, expand to remembered original sources + bench sources!
         if not only_site and len(all_hits) < 3:
             used_keys = {s["key"] for s in sources}
-            extra_pool = [s for s in all_healthy[top_limit:] if s["key"] not in used_keys]
+            used_urls = {(s.get("api_url") or "").strip().rstrip("/").lower() for s in sources}
+            extra_pool: List[Dict[str, Any]] = []
+
+            # Priority 1: Remembered original sources that previously matched this title (v2.4.1)!
+            mem_rows = self.store.find_title_sources(wd_norm, limit=6)
+            mem_keys: Set[str] = set()
+            for mr in mem_rows:
+                m_url = (mr.get("api_url") or "").strip()
+                m_norm = m_url.rstrip("/").lower()
+                if not m_url or m_norm in used_urls or mr["source_key"] in used_keys:
+                    continue
+                if block_adult and is_adult_content(mr.get("source_name", ""), "", m_url):
+                    continue
+                extra_pool.append(
+                    {
+                        "key": mr["source_key"],
+                        "name": mr.get("source_name") or mr["source_key"],
+                        "api_url": m_url,
+                        "headers": {},
+                        "score": 0.65,
+                    }
+                )
+                used_keys.add(mr["source_key"])
+                used_urls.add(m_norm)
+                mem_keys.add(mr["source_key"])
+
+            # Priority 2: Healthy bench & remaining sources
+            for s in all_healthy[top_limit:]:
+                if len(extra_pool) >= 8:
+                    break
+                if s["key"] not in used_keys:
+                    extra_pool.append(s)
+                    used_keys.add(s["key"])
             if len(extra_pool) < 6:
                 for s in self.store.list_sources():
                     if len(extra_pool) >= 8:
@@ -1443,6 +1483,7 @@ class VodAggregator:
                         extra_pool.append(s)
                         used_keys.add(s["key"])
             if extra_pool:
+                before_extra = len(all_hits)
                 epool = ThreadPoolExecutor(max_workers=min(8, len(extra_pool)))
                 try:
                     efuts = [epool.submit(_search_one, s) for s in extra_pool[:8]]
@@ -1456,9 +1497,15 @@ class VodAggregator:
                         pass
                 finally:
                     epool.shutdown(wait=False, cancel_futures=True)
+                if mem_keys and len(all_hits) > before_extra:
+                    self.store.add_log("cms", "片名记忆复活", "ready_1080p", f"当前主力未搜全，已从历史记忆原源复活搜出「{wd}」")
 
         all_hits.sort(key=lambda x: (-x["_exact"], -x["_score"]))
+        mem_to_save: List[Any] = []
         for h in all_hits:
+            mem_item = h.pop("_mem", None)
+            if mem_item and len(mem_to_save) < 12:
+                mem_to_save.append(mem_item)
             norm = re.sub(r"\W+", "", h["vod_name"].lower())
             if not only_site and norm in by_norm:
                 if not by_norm[norm]["vod_pic"] and h["vod_pic"]:
@@ -1469,6 +1516,9 @@ class VodAggregator:
             if not only_site:
                 by_norm[norm] = h
             results.append(h)
+
+        if mem_to_save:
+            threading.Thread(target=self.store.record_title_sources_batch, args=(mem_to_save,), daemon=True).start()
 
         elapsed_ms = int((time.time() - t_start) * 1000)
         self.store.add_log("cms", "极速搜索", "info", f"搜索「{wd}」耗时 {elapsed_ms}ms，命中 {len(results)} 条结果", latency_ms=elapsed_ms)
@@ -1576,7 +1626,46 @@ class VodAggregator:
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
 
-            # Second-wave revival: if original source failed/eliminated and Top sources had 0 hits, search all healthy + bench!
+            # Second-wave revival: check remembered original sources FIRST, then all healthy + bench!
+            if not candidates and title:
+                mem_rows = self.store.find_title_sources(norm_title, limit=6)
+                for mr in mem_rows:
+                    m_url = (mr.get("api_url") or "").strip()
+                    if not m_url or (block_adult and is_adult_content(mr.get("source_name", ""), "", m_url)):
+                        continue
+                    fake_src = {
+                        "key": mr["source_key"],
+                        "name": mr.get("source_name") or mr["source_key"],
+                        "api_url": m_url,
+                        "headers": {},
+                        "score": 0.65,
+                        "avg_speed_kbps": 0.0,
+                        "last_tier": "高清",
+                    }
+                    got_lst = None
+                    if mr.get("raw_vod_id"):
+                        d_id = _cms_request(m_url, {"ac": "detail", "ids": mr["raw_vod_id"]}, timeout=3.5)
+                        if d_id and isinstance(d_id.get("list"), list) and d_id["list"]:
+                            got_lst = d_id["list"]
+                    if not got_lst:
+                        d_wd = _cms_request(m_url, {"ac": "detail", "wd": title}, timeout=3.5)
+                        if d_wd and isinstance(d_wd.get("list"), list) and d_wd["list"]:
+                            for it_m in d_wd["list"][:6]:
+                                if re.sub(r"\W+", "", (it_m.get("vod_name") or "").lower()) == norm_title:
+                                    got_lst = [it_m]
+                                    break
+                            if not got_lst:
+                                got_lst = [d_wd["list"][0]]
+                    if got_lst:
+                        candidates.append((fake_src, got_lst[0]))
+                        self.store.add_log(
+                            "cms",
+                            "片名记忆复活",
+                            "ready_1080p",
+                            f"已从曾看过的原源({fake_src['name']})直接复活「{title}」播放线路",
+                        )
+                        break
+
             if not candidates and title:
                 fallback_pool = self._healthy_sources("")[:top_limit]
                 seen_k = {s["key"] for s in fallback_pool}
@@ -1613,6 +1702,16 @@ class VodAggregator:
 
         if block_adult and is_adult_content(candidates[0][1].get("vod_name", ""), candidates[0][1].get("type_name", "")):
             return {"code": 1, "msg": "blocked adult", "list": []}
+
+        # v2.4.1: Remember title -> original source(s) in SQLite for future search & playback revival!
+        detail_mem_rows = []
+        for s_m, it_m in candidates[:6]:
+            t_m = (it_m.get("vod_name") or title or "").strip()
+            nt_m = re.sub(r"\W+", "", t_m.lower())
+            if nt_m and s_m.get("api_url"):
+                detail_mem_rows.append((nt_m, s_m["key"], t_m, s_m.get("name", s_m["key"]), s_m["api_url"], str(it_m.get("vod_id", ""))))
+        if detail_mem_rows:
+            threading.Thread(target=self.store.record_title_sources_batch, args=(detail_mem_rows,), daemon=True).start()
 
         # Rank candidate lines immediately by pre-measured real bandwidth & quality score (NO blocking probe!)
         # and fire async background WARM pre-fetching of the #1 line's M3U8 + Seg0 + Seg1 into NAS RAM!

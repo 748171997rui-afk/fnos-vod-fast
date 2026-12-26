@@ -265,6 +265,17 @@ class Store:
                     backups_json TEXT NOT NULL DEFAULT '[]',
                     updated_at REAL NOT NULL DEFAULT 0
                 );
+
+                CREATE TABLE IF NOT EXISTS watched_title_sources (
+                    norm_title TEXT NOT NULL,
+                    source_key TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    source_name TEXT NOT NULL DEFAULT '',
+                    api_url TEXT NOT NULL,
+                    raw_vod_id TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (norm_title, source_key)
+                );
                 """
             )
             # Seamless schema migration for existing v1.0-v1.3 databases
@@ -659,3 +670,49 @@ class Store:
         except Exception:
             d["backups"] = []
         return d
+
+    # ---------------- Title -> Original Source Memory (v2.4.1 revival) ----------------
+
+    def record_title_sources_batch(self, items: List[Any]) -> None:
+        """Persist (norm_title, source_key, title, source_name, api_url, raw_vod_id) for future search/play revival."""
+        if not items:
+            return
+        now = time.time()
+        rows = []
+        for norm_t, skey, title, sname, api_url, raw_id in items:
+            if not norm_t or not skey or not api_url:
+                continue
+            rows.append((norm_t[:120], skey[:40], (title or "")[:120], (sname or skey)[:60], api_url.strip(), str(raw_id or "")[:64], now))
+        if not rows:
+            return
+        with self._lock, self._conn() as conn:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO watched_title_sources
+                (norm_title, source_key, title, source_name, api_url, raw_vod_id, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            cnt = conn.execute("SELECT COUNT(*) AS c FROM watched_title_sources").fetchone()["c"]
+            if cnt > 2500:
+                conn.execute(
+                    "DELETE FROM watched_title_sources WHERE rowid NOT IN (SELECT rowid FROM watched_title_sources ORDER BY updated_at DESC LIMIT 2000)"
+                )
+
+    def find_title_sources(self, norm_query: str, limit: int = 8) -> List[Dict[str, Any]]:
+        """Lookup remembered original sources for an exact or partial normalized title."""
+        q = (norm_query or "").strip().lower()
+        if not q:
+            return []
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM watched_title_sources
+                WHERE norm_title = ? OR norm_title LIKE ?
+                ORDER BY (CASE WHEN norm_title = ? THEN 0 ELSE 1 END), updated_at DESC
+                LIMIT ?
+                """,
+                (q, f"%{q}%", q, max(1, int(limit))),
+            ).fetchall()
+        return [dict(r) for r in rows]

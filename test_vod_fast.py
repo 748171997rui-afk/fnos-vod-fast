@@ -490,6 +490,53 @@ class TestVodFast(unittest.TestCase):
             finally:
                 agg_mod._cms_request = orig_req
 
+    def test_title_source_memory_revives_search_and_detail(self):
+        import aggregator as agg_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            # Current Top source does NOT have the old kids anime
+            store.upsert_source("cur_top", "当前主力", "https://cur.test/api.php/provide/vod/")
+            store.record_probe_result("cur_top", True, 100, "1080P", "1920x1080", "H.264", speed_kbps=2500.0)
+            # Remember that an older/removed source 'old_anime_src' previously served 机神战队
+            store.record_title_sources_batch([
+                ("机神战队", "old_anime_src", "机神战队", "老动漫源", "https://old-anime.test/api.php/provide/vod/", "555"),
+            ])
+
+            agg = agg_mod.VodAggregator(store)
+            agg.stop_scheduler()
+            orig_req = agg_mod._cms_request
+
+            def _fake_cms(api_url, params, headers=None, timeout=3.0):
+                if "old-anime.test" in api_url:
+                    return {
+                        "list": [{
+                            "vod_id": "555",
+                            "vod_name": "机神战队",
+                            "vod_pic": "https://old-anime.test/p.jpg",
+                            "vod_remarks": "全26集",
+                            "vod_play_from": "m3u8",
+                            "vod_play_url": "第01集$https://old-anime.test/ep1.m3u8",
+                        }]
+                    }
+                return {"list": []}
+
+            agg_mod._cms_request = _fake_cms
+            try:
+                # 1. Search revives from remembered original source even though cur_top returned 0 hits!
+                sr = agg._cms_search("机神", "")
+                self.assertEqual(len(sr["list"]), 1)
+                self.assertEqual(sr["list"][0]["vod_name"], "机神战队")
+
+                # 2. Detail revives directly from remembered original source!
+                fake_id = agg._encode_id("cur_top", "000", "机神战队")
+                det = agg._cms_detail(fake_id, "http://192.168.193.39:18690", "")
+                self.assertEqual(len(det["list"]), 1)
+                self.assertIn("老动漫源", det["list"][0]["vod_play_from"])
+                self.assertIn("/proxy/m3u8/", det["list"][0]["vod_play_url"])
+            finally:
+                agg_mod._cms_request = orig_req
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
