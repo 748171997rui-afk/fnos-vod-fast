@@ -627,23 +627,24 @@ class VodAggregator:
         self._scanning = True
         try:
             settings = self.store.get_settings()
-            top_n = max(1, int(settings.get("top_fast_limit", 8) or 8))
+            top_n = max(1, int(settings.get("top_fast_limit", 15) or 15))
+            ok_statuses = ("ready_1080p",) if settings.get("strict_1080p", True) else ("ready_1080p", "ready_720p")
 
             all_enabled = [s for s in self.store.list_sources() if s["enabled"]]
-            ready_now = [s for s in all_enabled if s["status"] == "ready_1080p"]
+            ready_now = [s for s in all_enabled if s["status"] in ok_statuses]
 
             # If we have no active sources yet, run initial 100-pool fill first
             if not ready_now and len(all_enabled) < top_n:
                 self.fill_pool_to_100(target_pool=100)
                 all_enabled = [s for s in self.store.list_sources() if s["enabled"]]
 
-            # Step 1: Test ONLY current Top 8 active sources
+            # Step 1: Test ONLY current Top N active sources
             top_active = ready_now[:top_n]
             tested_keys = set()
             if top_active:
                 self.discover_message = f"正在复测当前主力前 {len(top_active)} 名（不达标将淘汰并由候补递补）..."
                 self.store.add_log("league", "主力复测", "info", self.discover_message)
-                with ThreadPoolExecutor(max_workers=4, thread_name_prefix="top8-check") as pool:
+                with ThreadPoolExecutor(max_workers=6, thread_name_prefix="topN-check") as pool:
                     futs = [pool.submit(self.probe_single_source, s, True, True) for s in top_active]
                     for s in top_active:
                         tested_keys.add(s["key"])
@@ -654,25 +655,25 @@ class VodAggregator:
                             pass
 
             # Step 2: Promote from bench until we have `top_n` verified passing active sources
-            # Up to 2 refill rounds if bench runs dry
+            # Up to 3 refill rounds if bench runs dry
             for refill_round in range(3):
                 while True:
-                    cur_ready = [s for s in self.store.list_sources() if s["enabled"] and s["status"] == "ready_1080p"]
+                    cur_ready = [s for s in self.store.list_sources() if s["enabled"] and s["status"] in ok_statuses]
                     verified_active = [s for s in cur_ready if s["key"] in tested_keys]
                     if len(verified_active) >= top_n:
                         break
 
-                    # Pick untested bench candidates: existing ready_1080p bench (#9+) first, then pending/others
+                    # Pick untested bench candidates: existing ready bench first, then pending/low_res
                     bench = [
                         s for s in self.store.list_sources()
                         if s["enabled"] and s["key"] not in tested_keys
                     ]
-                    bench.sort(key=lambda s: (0 if s["status"] == "ready_1080p" else (1 if s["status"] == "pending" else 2), -s["score"]))
+                    bench.sort(key=lambda s: (0 if s["status"] in ok_statuses else (1 if s["status"] == "pending" else 2), -s["score"]))
                     if not bench:
                         break
 
                     need = top_n - len(verified_active)
-                    batch = bench[: max(need, 4)]
+                    batch = bench[: min(max(need, 4), 6)]
                     self.discover_message = f"主力缺 {need} 名，正在测试 {len(batch)} 个候补源递补..."
                     self.store.add_log("league", "候补递补", "info", self.discover_message)
                     with ThreadPoolExecutor(max_workers=len(batch), thread_name_prefix="bench-promo") as pool:
@@ -686,7 +687,7 @@ class VodAggregator:
                                 pass
 
                 # Check if Top N is now full
-                cur_ready = [s for s in self.store.list_sources() if s["enabled"] and s["status"] == "ready_1080p"]
+                cur_ready = [s for s in self.store.list_sources() if s["enabled"] and s["status"] in ok_statuses]
                 verified_active = [s for s in cur_ready if s["key"] in tested_keys]
                 if len(verified_active) >= top_n or refill_round >= 2:
                     break

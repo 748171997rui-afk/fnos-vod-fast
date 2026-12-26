@@ -494,11 +494,12 @@ def make_handler(ctx: AppContext):
             base = (settings.get("public_base_url") or self._base_url()).rstrip("/")
             tok = (settings.get("access_token") or "").strip()
             tok_q = f"?token={tok}" if tok else ""
-            top_n = max(1, int(settings.get("top_fast_limit", 8) or 8))
+            top_n = max(1, int(settings.get("top_fast_limit", 15) or 15))
+            ok_statuses = ("ready_1080p",) if settings.get("strict_1080p", True) else ("ready_1080p", "ready_720p")
             ready_rank = 0
             bench_cnt = 0
             for s in sources:
-                if s["enabled"] and s["status"] == "ready_1080p" and not s["is_circuit_open"]:
+                if s["enabled"] and s["status"] in ok_statuses and not s["is_circuit_open"]:
                     ready_rank += 1
                     if ready_rank <= top_n:
                         s["league_role"] = "top"

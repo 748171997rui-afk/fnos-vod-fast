@@ -23,7 +23,7 @@ COOLDOWN_STEP2_SEC = 3 * 3600      # 4..5 consecutive fails -> 3h
 COOLDOWN_STEP3_SEC = 12 * 3600     # >=6 consecutive fails -> 12h
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
-    "strict_1080p": True,          # True: only >=1080P; False: prefer 1080P, allow 720P fallback
+    "strict_1080p": False,         # True: only >=1080P; False: prefer 1080P, allow fast 720P
     "auto_delete_failed": True,    # Auto-delete sources that fail stream probing
     "block_adult": True,           # Filter adult categories, titles, and sources
     "enable_ad_filter": True,      # HLS strong-evidence ad removal
@@ -36,7 +36,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "disk_cache_gb": 10,           # v2.0 Disk LRU cache cap in GB
     "enable_douban_home": True,    # Use Douban hot movie/TV wall on home page
     "target_1080p_count": 100,     # Initial deduplicated source pool target (100 sources)
-    "top_fast_limit": 10,          # Active Top N fastest sources (default 10)
+    "top_fast_limit": 15,          # Active Top N fastest sources (default 15)
     "github_max_sources": 100,     # Max sources per GitHub crawl round
     "daily_scan_hour": 2,          # Daily full scan hour (02:00 local time)
     "probe_timeout_sec": 3.5,      # HTTP probe timeout
@@ -339,10 +339,14 @@ class Store:
             return cur.rowcount
 
     def count_ready_1080p(self) -> int:
+        strict = bool(self.get_settings().get("strict_1080p", True))
+        sql = (
+            "SELECT COUNT(*) AS cnt FROM sources WHERE enabled=1 AND status='ready_1080p'"
+            if strict
+            else "SELECT COUNT(*) AS cnt FROM sources WHERE enabled=1 AND status IN ('ready_1080p', 'ready_720p')"
+        )
         with self._lock, self._conn() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM sources WHERE enabled=1 AND status='ready_1080p'"
-            ).fetchone()
+            row = conn.execute(sql).fetchone()
             return int(row["cnt"]) if row else 0
 
     def add_log(
